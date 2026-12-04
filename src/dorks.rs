@@ -1,4 +1,4 @@
-use crate::models::{DorkCategory, DorkQuery};
+use crate::models::{DorkCategory, DorkQuery, LeakScope};
 
 /// Parameters describing the person auditing their own digital footprint.
 /// Supports searching by Name, Aliases, Email, Phone Number, Username, or any combination.
@@ -10,6 +10,9 @@ pub struct ScanTarget {
     pub context_keywords: Vec<String>,
     pub emails: Vec<String>,
     pub phones: Vec<String>,
+    pub phone_country_code: String,
+    pub email_scope: LeakScope,
+    pub phone_scope: LeakScope,
     pub auto_handles: bool,
     pub strict_context: bool,
 }
@@ -140,8 +143,68 @@ impl ScanTarget {
         }
     }
 
-    /// Generates common formatting variations of user-supplied phone numbers
-    /// (10-digit, 11-digit leading-0, +91 / 91 country code, and spaced/hyphenated formats).
+    /// Returns the clean digits of the selected country code (e.g. `"+91"` -> `"91"`, `"+1"` -> `"1"`).
+    pub fn country_code_digits(&self) -> String {
+        let digits: String = self
+            .phone_country_code
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            "91".to_string()
+        } else {
+            digits
+        }
+    }
+
+    /// Extracts `(effective_cc_digits, national_digits)` for a single user-supplied phone string,
+    /// stripping any leading country code (`+CC` / `00CC` / `CC`) or trunk `0` so we can search
+    /// BOTH with and without the country code.
+    fn parse_phone_parts(&self, raw_phone: &str) -> Option<(String, String, String)> {
+        let trimmed = raw_phone.trim();
+        let raw_digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
+        if raw_digits.len() < 7 {
+            return None;
+        }
+
+        let selected_cc = self.country_code_digits();
+        let mut effective_cc = selected_cc.clone();
+
+        // If user explicitly typed `+<cc> ...` with a different country code, respect that prefix too
+        if trimmed.starts_with('+') && !raw_digits.starts_with(&selected_cc) {
+            let explicit_prefix: String = trimmed[1..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect();
+            if (1..=3).contains(&explicit_prefix.len()) && raw_digits.len() > explicit_prefix.len() + 6 {
+                effective_cc = explicit_prefix;
+            }
+        }
+
+        let mut nat = raw_digits.as_str();
+        if nat.starts_with("00")
+            && nat.len() >= 2 + effective_cc.len() + 7
+            && nat[2..].starts_with(&effective_cc)
+        {
+            nat = &nat[2 + effective_cc.len()..];
+        } else if effective_cc == "1" {
+            if nat.len() == 11 && nat.starts_with('1') {
+                nat = &nat[1..];
+            }
+        } else if nat.starts_with(&effective_cc) && nat.len() >= effective_cc.len() + 8 {
+            nat = &nat[effective_cc.len()..];
+        }
+
+        // Strip trunk `0` (e.g. `09876543210` -> `9876543210`, `07911123456` -> `7911123456`)
+        if nat.starts_with('0') && nat.len() >= 10 {
+            nat = &nat[1..];
+        }
+
+        Some((effective_cc, nat.to_string(), raw_digits))
+    }
+
+    /// Generates formatting variations BOTH without country code and with the selected country code
+    /// (e.g. `9876543210`, `09876543210`, `+91 9876543210`, `+919876543210`, `919876543210`, `98765 43210`, `987-654-3210`).
     pub fn phone_variants(&self) -> Vec<String> {
         let mut out = Vec::new();
         for p in &self.phones {
@@ -149,30 +212,71 @@ impl ScanTarget {
             if trimmed.is_empty() {
                 continue;
             }
-            if !out.contains(&trimmed.to_string()) {
-                out.push(trimmed.to_string());
-            }
 
-            let digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 10 {
-                let last10 = &digits[digits.len() - 10..];
-                let mut candidates = vec![
-                    last10.to_string(),
-                    format!("0{}", last10),
-                    format!("+91 {}", last10),
-                    format!("+91{}", last10),
-                    format!("91{}", last10),
-                    format!("+91-{}", last10),
-                    format!("{} {}", &last10[..5], &last10[5..]),
-                    format!("+91 {} {}", &last10[..5], &last10[5..]),
-                    format!("{}-{}-{}", &last10[..3], &last10[3..6], &last10[6..]),
-                ];
-                if digits.len() == 11 && !candidates.contains(&digits) {
-                    candidates.insert(1, digits.clone());
+            if let Some((cc, nat, raw_digits)) = self.parse_phone_parts(trimmed) {
+                let mut candidates = Vec::new();
+
+                // 1. Without country code (raw national + trunk 0)
+                candidates.push(nat.clone());
+                if cc != "1" {
+                    candidates.push(format!("0{}", nat));
                 }
+
+                // 2. With country code (+CC spaced, +CC compact, CC compact)
+                candidates.push(format!("+{} {}", cc, nat));
+                candidates.push(format!("+{}{}", cc, nat));
+                candidates.push(format!("{}{}", cc, nat));
+
+                // 3. Common spaced / dashed formats (without & with CC)
+                if nat.len() == 10 {
+                    if cc == "1" {
+                        candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                        candidates.push(format!("+1 {}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                    } else {
+                        candidates.push(format!("{} {}", &nat[..5], &nat[5..]));
+                        candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                        candidates.push(format!("+{} {} {}", cc, &nat[..5], &nat[5..]));
+                    }
+                }
+
+                if raw_digits.len() == 11 && !candidates.contains(&raw_digits) {
+                    candidates.insert(1, raw_digits);
+                }
+                if !candidates.contains(&trimmed.to_string()) {
+                    candidates.push(trimmed.to_string());
+                }
+
                 for c in candidates {
                     if !out.contains(&c) {
                         out.push(c);
+                    }
+                }
+            } else if !out.contains(&trimmed.to_string()) {
+                out.push(trimmed.to_string());
+            }
+        }
+        out
+    }
+
+    /// Returns normalized digit sequences (without CC, with trunk `0`, and with `CC` / `00CC`)
+    /// for exact phone leak comparison in the analyzer.
+    pub fn normalized_phone_digits(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for p in &self.phones {
+            if let Some((cc, nat, raw_digits)) = self.parse_phone_parts(p) {
+                let mut forms = vec![nat.clone()];
+                if cc != "1" {
+                    forms.push(format!("0{}", nat));
+                }
+                forms.push(format!("{}{}", cc, nat));
+                forms.push(format!("0{}{}", cc, nat));
+                forms.push(format!("00{}{}", cc, nat));
+                if !forms.contains(&raw_digits) {
+                    forms.push(raw_digits);
+                }
+                for f in forms {
+                    if !out.contains(&f) {
+                        out.push(f);
                     }
                 }
             }
@@ -180,33 +284,29 @@ impl ScanTarget {
         out
     }
 
-    /// Returns normalized digit sequences (10-digit core, 11-digit leading-0, and full digits)
-    /// for matching phone leaks in the analyzer.
-    pub fn normalized_phone_digits(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for p in &self.phones {
-            let digits: String = p.chars().filter(|c| c.is_ascii_digit()).collect();
-            if digits.len() >= 10 {
-                let last10 = digits[digits.len() - 10..].to_string();
-                if !out.contains(&last10) {
-                    out.push(last10.clone());
-                }
-                let with_zero = format!("0{}", last10);
-                if !out.contains(&with_zero) {
-                    out.push(with_zero);
-                }
-                let with_91 = format!("91{}", last10);
-                if !out.contains(&with_91) {
-                    out.push(with_91);
-                }
-                if digits.len() == 11 && !out.contains(&digits) {
-                    out.push(digits);
-                }
-            } else if digits.len() >= 7 && !out.contains(&digits) {
-                out.push(digits);
-            }
+    /// Checks whether a candidate phone number's digits match any user-supplied target phone
+    /// (either with or without the selected country code / trunk zero).
+    pub fn matches_phone_digits(&self, candidate_digits: &str) -> bool {
+        if candidate_digits.len() < 7 {
+            return false;
         }
-        out
+        self.normalized_phone_digits()
+            .iter()
+            .any(|norm| norm == candidate_digits)
+    }
+
+    /// Checks whether a candidate email matches one of the user's explicit target emails
+    /// (including Gmail dot-insensitivity on `@gmail.com` / `@googlemail.com`).
+    pub fn matches_target_email(&self, candidate_email: &str) -> bool {
+        let cand = candidate_email.trim().to_lowercase();
+        if cand.is_empty() {
+            return false;
+        }
+        let cand_norm = normalize_gmail_address(&cand);
+        self.emails.iter().any(|te| {
+            let t = te.trim().to_lowercase();
+            !t.is_empty() && (t == cand || normalize_gmail_address(&t) == cand_norm)
+        })
     }
 
     /// Generates combined full-name handle permutations (plus email local-part handles!).
@@ -251,14 +351,56 @@ impl ScanTarget {
     }
 }
 
-/// Generates targeted search queries for Name, Aliases, Context, Email, and Phone Number.
+pub const MAX_BROWSER_DORK_TABS: usize = 7;
+
+/// Normalizes `@gmail.com` / `@googlemail.com` addresses (stripping dots and `+tag` in the local part)
+/// so `jane.doe@gmail.com` and `janedoe@gmail.com` are recognized as the same Gmail account.
+pub fn normalize_gmail_address(email: &str) -> String {
+    let lower = email.trim().to_lowercase();
+    if let Some((local, domain)) = lower.split_once('@') {
+        if domain == "gmail.com" || domain == "googlemail.com" {
+            let base = local.split('+').next().unwrap_or(local);
+            let clean_local: String = base.chars().filter(|&c| c != '.').collect();
+            return format!("{}@gmail.com", clean_local);
+        }
+    }
+    lower
+}
+
+/// Identifies whether a dork label (`dork_used`) came from an independent exact Email dork or
+/// independent exact Phone dork (rather than a general Name-only query).
+pub fn classify_direct_pii_query(dork_used: &str, target: &ScanTarget) -> (bool, bool) {
+    let lower = dork_used.to_lowercase();
+    let has_name = target
+        .exact_name_variants()
+        .iter()
+        .any(|v| !v.is_empty() && lower.contains(&v.to_lowercase()));
+    if has_name {
+        return (false, false);
+    }
+
+    let is_email_dork = target.emails.iter().any(|e| {
+        let t = e.trim().to_lowercase();
+        !t.is_empty() && lower.contains(&t)
+    });
+    let is_phone_dork = target
+        .phone_variants()
+        .iter()
+        .any(|p| !p.is_empty() && lower.contains(&p.to_lowercase()));
+
+    (is_email_dork, is_phone_dork)
+}
+
+/// Generates targeted Google dork queries for Name, Email, Phone Number (with & without Country Code),
+/// Context, and optional Name-associated Gmail/Phone leak discovery.
+/// Ordered so independent Email and Phone searches ALWAYS get top priority alongside Name!
 pub fn generate_dorks(target: &ScanTarget) -> Vec<DorkQuery> {
     let variants = target.exact_name_variants();
+    let name_clause = target.strict_name_clause();
     let mut dorks = Vec::new();
 
-    // --- A. Name & Alias Dorks (if `--name` or `--alias` was provided) ---
+    // 1. Primary Exact Forward Full-Name Dork (if Name provided)
     if let Some(forward_name) = variants.first() {
-        // 1. Exact Quoted Forward Full-Name Search ("Jane Doe")
         dorks.push(DorkQuery {
             category: DorkCategory::GeneralMentions,
             query: format!("\"{}\"", forward_name),
@@ -267,86 +409,202 @@ pub fn generate_dorks(target: &ScanTarget) -> Vec<DorkQuery> {
                 forward_name
             ),
         });
+    }
 
-        // 2. Exact Quoted Swapped Full-Name & Alias Searches ("Doe Jane" / Aliases)
-        for alt_name in variants.iter().skip(1).take(3) {
+    // 2. Independent Email / Gmail Dorks (searched separately even when Name is also entered!)
+    let mut email_clauses = Vec::new();
+    for email in &target.emails {
+        let trimmed = email.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let exact_q = format!("\"{}\"", trimmed);
+        if !email_clauses.contains(&exact_q) {
+            email_clauses.push(exact_q);
+        }
+        // For @gmail.com addresses containing dots, also search the undotted Gmail alias
+        let norm_gmail = normalize_gmail_address(trimmed);
+        if norm_gmail.ends_with("@gmail.com") && !norm_gmail.eq_ignore_ascii_case(trimmed) {
+            let alt_q = format!("\"{}\"", norm_gmail);
+            if !email_clauses.contains(&alt_q) {
+                email_clauses.push(alt_q);
+            }
+        }
+    }
+    if !email_clauses.is_empty() {
+        let joined_emails = email_clauses.iter().take(4).cloned().collect::<Vec<_>>().join(" OR ");
+        let email_expr = if email_clauses.len() > 1 {
+            format!("({})", joined_emails)
+        } else {
+            joined_emails.clone()
+        };
+
+        dorks.push(DorkQuery {
+            category: DorkCategory::ContactAndPii,
+            query: joined_emails,
+            description: format!(
+                "Independent Google dork for exact email exposure ({})",
+                target.emails.join(", ")
+            ),
+        });
+
+        // Concise file, spreadsheet & paste leak dork specifically for the entered email (keeps operator count Google-safe)
+        dorks.push(DorkQuery {
+            category: DorkCategory::DocumentsAndFiles,
+            query: format!(
+                "{} (filetype:pdf OR filetype:xlsx OR filetype:csv OR site:pastebin.com)",
+                email_expr
+            ),
+            description: format!(
+                "Deep document, spreadsheet & paste leak dork for email ({})",
+                target.emails.join(", ")
+            ),
+        });
+    }
+
+    // 3. Independent Phone Number Dork — Concise 4-variant query covering BOTH With & Without Selected Country Code!
+    let phone_vars = target.phone_variants();
+    if !phone_vars.is_empty() {
+        let mut concise_phone_vars: Vec<String> = Vec::new();
+        for p in &phone_vars {
+            if concise_phone_vars.len() >= 4 {
+                break;
+            }
+            if !concise_phone_vars.contains(p) {
+                concise_phone_vars.push(p.clone());
+            }
+        }
+        let phone_clause = concise_phone_vars
+            .iter()
+            .map(|p| format!("\"{}\"", p))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let cc_display = format!("+{}", target.country_code_digits());
+        dorks.push(DorkQuery {
+            category: DorkCategory::ContactAndPii,
+            query: phone_clause.clone(),
+            description: format!(
+                "Independent phone dork with ({}) & without country code ({})",
+                cc_display,
+                target.phones.join(", ")
+            ),
+        });
+
+        // For Phone-only (or Email+Phone without Name), also add a dedicated PDF/Excel/CSV leak dork for the phone
+        if variants.is_empty() {
+            dorks.push(DorkQuery {
+                category: DorkCategory::DocumentsAndFiles,
+                query: format!(
+                    "({}) (filetype:pdf OR filetype:xlsx OR filetype:csv OR site:pastebin.com)",
+                    phone_clause
+                ),
+                description: format!(
+                    "Deep PDF, roster, spreadsheet & paste leak dork for phone ({})",
+                    target.phones.join(", ")
+                ),
+            });
+        }
+    }
+
+    // 4. Remaining Name-Based Dorks (Swapped Name, Context, Documents, Social Profiles, and Associated Gmail/Phone Discovery)
+    if let Some(forward_name) = variants.first() {
+        // 4a. Swapped Full-Name & Alias Dork (grouped cleanly so all swapped/alias forms fit in 1 tab)
+        let alt_variants: Vec<String> = variants
+            .iter()
+            .skip(1)
+            .take(3)
+            .map(|v| format!("\"{}\"", v))
+            .collect();
+        if !alt_variants.is_empty() {
             dorks.push(DorkQuery {
                 category: DorkCategory::GeneralMentions,
-                query: format!("\"{}\"", alt_name),
-                description: format!("Swapped / alias name references for \"{}\"", alt_name),
+                query: alt_variants.join(" OR "),
+                description: format!(
+                    "Swapped / alias full-name references ({})",
+                    variants.iter().skip(1).take(3).cloned().collect::<Vec<_>>().join(", ")
+                ),
             });
         }
 
-        // 3. Context-Correlated Search (Full Name + Context Keywords like College, Company, City)
-        if !target.context_keywords.is_empty() {
-            for ctx in &target.context_keywords {
-                let trimmed = ctx.trim();
-                if !trimmed.is_empty() {
-                    dorks.push(DorkQuery {
-                        category: DorkCategory::GeneralMentions,
-                        query: format!("{} \"{}\"", target.strict_name_clause(), trimmed),
-                        description: format!(
-                            "Targeted context search correlating full name with \"{}\"",
-                            trimmed
-                        ),
-                    });
-                }
+        // 4b. Context-Correlated Search (Full Name + Context Keywords like College, Company, City)
+        let clean_contexts: Vec<&str> = target
+            .context_keywords
+            .iter()
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !clean_contexts.is_empty() {
+            if clean_contexts.len() == 1 {
+                dorks.push(DorkQuery {
+                    category: DorkCategory::GeneralMentions,
+                    query: format!("{} \"{}\"", name_clause, clean_contexts[0]),
+                    description: format!(
+                        "Targeted context dork correlating full name with \"{}\"",
+                        clean_contexts[0]
+                    ),
+                });
+            } else {
+                let ctx_or = clean_contexts
+                    .iter()
+                    .take(4)
+                    .map(|c| format!("\"{}\"", c))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                dorks.push(DorkQuery {
+                    category: DorkCategory::GeneralMentions,
+                    query: format!("{} ({})", name_clause, ctx_or),
+                    description: format!(
+                        "Targeted context dork correlating full name with ({})",
+                        clean_contexts.join(", ")
+                    ),
+                });
             }
         }
 
-        // 4. Exact Full-Name + PDF / Document Exposure
+        // 4c. Full-Name + Indexed PDFs & Spreadsheets (concise, proven Google-safe syntax)
         dorks.push(DorkQuery {
             category: DorkCategory::DocumentsAndFiles,
-            query: format!("\"{}\" filetype:pdf", forward_name),
+            query: format!("\"{}\" (filetype:pdf OR filetype:xlsx OR filetype:csv)", forward_name),
             description:
-                "Publicly indexed PDFs, resumes, rosters, and academic papers containing exact full name"
+                "Publicly indexed PDFs, resumes, rosters, and spreadsheets containing full name"
                     .to_string(),
         });
 
-        // 5. Exact Full-Name + Social / Developer Profiles
+        // 4d. Full-Name + Social & Developer Profiles (proven Google-safe syntax)
         dorks.push(DorkQuery {
             category: DorkCategory::SocialProfiles,
             query: format!(
                 "\"{}\" (site:linkedin.com OR site:instagram.com OR site:github.com OR site:facebook.com)",
                 forward_name
             ),
-            description: "Social & developer profile links containing exact full name".to_string(),
+            description: "Social & developer profile links containing full name".to_string(),
         });
-    }
 
-    // --- B. Email Address Dorks (works standalone or combined with Name!) ---
-    for email in &target.emails {
-        let trimmed = email.trim();
-        if trimmed.is_empty() {
-            continue;
+        // 4e. Optional: Discover ALL Gmail / Email Leaks Associated with Name
+        if target.email_scope == LeakScope::AllAssociated {
+            dorks.push(DorkQuery {
+                category: DorkCategory::ContactAndPii,
+                query: format!("\"{}\" \"@gmail.com\"", forward_name),
+                description:
+                    "Google dork discovering all Gmail leaks associated with full name"
+                        .to_string(),
+            });
         }
-        dorks.push(DorkQuery {
-            category: DorkCategory::ContactAndPii,
-            query: format!("\"{}\"", trimmed),
-            description: format!("Direct web, paste, commit & document leaks for email '{}'", trimmed),
-        });
+
+        // 4f. Optional: Discover ALL Phone Number Leaks Associated with Name
+        if target.phone_scope == LeakScope::AllAssociated {
+            let cc_plus = format!("+{}", target.country_code_digits());
+            dorks.push(DorkQuery {
+                category: DorkCategory::ContactAndPii,
+                query: format!("\"{}\" (\"phone\" OR \"mobile\" OR \"{}\")", forward_name, cc_plus),
+                description:
+                    "Google dork discovering all phone number leaks associated with full name"
+                        .to_string(),
+            });
+        }
     }
 
-    // --- C. Phone Number Dorks (works standalone or combined with Name!) ---
-    let phone_vars = target.phone_variants();
-    if !phone_vars.is_empty() {
-        let phone_clause = phone_vars
-            .iter()
-            .take(7)
-            .map(|p| format!("\"{}\"", p))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        dorks.push(DorkQuery {
-            category: DorkCategory::ContactAndPii,
-            query: phone_clause,
-            description: format!(
-                "Direct web, directory, resume & data-broker leaks for phone number ({})",
-                target.phones.join(", ")
-            ),
-        });
-    }
-
-    // --- D. Explicit User-Provided Handles ---
+    // 5. Explicit User-Provided Handles
     if !target.usernames.is_empty() {
         let handles = target
             .usernames
@@ -381,6 +639,9 @@ mod tests {
             context_keywords: vec![],
             emails: vec![],
             phones: vec![],
+            phone_country_code: "+91".to_string(),
+            email_scope: LeakScope::AllAssociated,
+            phone_scope: LeakScope::TargetOnly,
             auto_handles: true,
             strict_context: false,
         };
@@ -392,29 +653,42 @@ mod tests {
     }
 
     #[test]
-    fn test_phone_and_email_only_dorks() {
+    fn test_phone_and_email_dorks_with_country_code_and_combined_name() {
         let target = ScanTarget {
-            full_name: String::new(),
+            full_name: "Jane Doe".to_string(),
             aliases: vec![],
             usernames: vec![],
-            context_keywords: vec![],
-            emails: vec!["test@example.com".to_string()],
-            phones: vec!["+91 9876543210".to_string()],
+            context_keywords: vec!["MIT".to_string()],
+            emails: vec!["jane.doe@gmail.com".to_string()],
+            phones: vec!["9876543210".to_string()],
+            phone_country_code: "+44".to_string(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
             auto_handles: false,
             strict_context: false,
         };
 
         let dorks = generate_dorks(&target);
-        assert!(dorks.iter().any(|d| d.query.contains("test@example.com")));
-        assert!(dorks.iter().any(|d| d.query.contains("9876543210")));
-        assert!(dorks.iter().any(|d| d.query.contains("09876543210")));
-        assert_eq!(
-            target.normalized_phone_digits(),
-            vec![
-                "9876543210".to_string(),
-                "09876543210".to_string(),
-                "919876543210".to_string()
-            ]
-        );
+        // Independent email dork (with dotted + undotted Gmail) and independent phone dork (with +44 & without +44)
+        // must both exist within MAX_BROWSER_DORK_TABS even when Name + Context are provided!
+        let browser_slice: Vec<&DorkQuery> = dorks.iter().take(MAX_BROWSER_DORK_TABS).collect();
+        assert!(browser_slice.iter().any(|d| {
+            d.query.contains("\"jane.doe@gmail.com\"")
+                && d.query.contains("\"janedoe@gmail.com\"")
+                && !d.query.contains("Jane Doe")
+        }));
+        assert!(browser_slice.iter().any(|d| {
+            d.query.contains("\"9876543210\"")
+                && d.query.contains("\"+44 9876543210\"")
+                && d.query.contains("\"09876543210\"")
+                && !d.query.contains("Jane Doe")
+        }));
+
+        assert!(target.matches_phone_digits("9876543210"));
+        assert!(target.matches_phone_digits("09876543210"));
+        assert!(target.matches_phone_digits("449876543210"));
+        assert!(!target.matches_phone_digits("9876500000"));
+        assert!(target.matches_target_email("janedoe@gmail.com"));
+        assert!(!target.matches_target_email("other@gmail.com"));
     }
 }

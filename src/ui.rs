@@ -1,15 +1,15 @@
 use crate::analyzer::analyze_results;
 use crate::cache::QueryCache;
 use crate::config::AppConfig;
-use crate::dorks::{generate_dorks, ScanTarget};
+use crate::dorks::{generate_dorks, ScanTarget, MAX_BROWSER_DORK_TABS};
 use crate::engines::build_engine;
 use crate::engines::free::{run_direct_osint_sweep, run_second_stage_email_pivot};
 use crate::listener::{
-    accept_companion_results, bind_companion_listener, get_scan_live_state, mark_scan_finished,
-    read_full_http_request, set_scan_live_state, update_companion_heartbeat,
-    DEFAULT_COMPANION_PORT,
+    accept_companion_results, bind_companion_listener, get_scan_live_state, is_scan_cancelled,
+    mark_scan_finished, read_full_http_request, request_scan_stop, set_scan_live_state,
+    update_companion_heartbeat, wait_until_cancelled, DEFAULT_COMPANION_PORT,
 };
-use crate::models::{AnalyzedFinding, DorkQuery, RawSearchResult, RiskLevel};
+use crate::models::{AnalyzedFinding, DorkQuery, LeakScope, RawSearchResult, RiskLevel};
 use crate::{launch_desktop_app_window, open_urls_in_active_browser};
 use anyhow::{Context, Result};
 use console::style;
@@ -46,6 +46,12 @@ struct UiScanRequest {
     email: String,
     #[serde(default)]
     phone: String,
+    #[serde(default = "default_country_code")]
+    phone_country_code: String,
+    #[serde(default = "default_email_scope")]
+    email_scope: LeakScope,
+    #[serde(default)]
+    phone_scope: LeakScope,
     #[serde(default)]
     context: String,
     #[serde(default)]
@@ -59,6 +65,14 @@ struct UiScanRequest {
     deep_verify: bool,
 }
 
+fn default_country_code() -> String {
+    "+91".to_string()
+}
+
+fn default_email_scope() -> LeakScope {
+    LeakScope::AllAssociated
+}
+
 fn default_pages() -> usize {
     3
 }
@@ -68,6 +82,7 @@ struct UiScanResponse {
     target_label: String,
     engine_name: String,
     raw_hits_count: usize,
+    stopped: bool,
     dorks: Vec<DorkQuery>,
     findings: Vec<AnalyzedFinding>,
     summary: UiSummaryStats,
@@ -139,6 +154,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
                             Access-Control-Allow-Headers: Content-Type\r\n\
                             Access-Control-Allow-Private-Network: true\r\n\
+                            Connection: close\r\n\
                             Content-Length: 0\r\n\r\n";
                 let _ = socket.write_all(resp.as_bytes()).await;
             } else if first_line.starts_with("GET / ") || first_line.starts_with("GET /index.html")
@@ -151,6 +167,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                      Access-Control-Allow-Origin: *\r\n\
                      Cache-Control: no-store, no-cache, must-revalidate\r\n\
                      X-Content-Type-Options: nosniff\r\n\
+                     Connection: close\r\n\
                      Content-Length: {}\r\n\r\n",
                     body.len()
                 );
@@ -165,6 +182,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                      Content-Type: application/json\r\n\
                      Access-Control-Allow-Origin: *\r\n\
                      Cache-Control: no-store\r\n\
+                     Connection: close\r\n\
                      Content-Length: {}\r\n\r\n{}",
                     json.len(),
                     json
@@ -181,15 +199,16 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                 let resp = "HTTP/1.1 200 OK\r\n\
                             Access-Control-Allow-Origin: *\r\n\
                             Access-Control-Allow-Private-Network: true\r\n\
+                            Connection: close\r\n\
                             Content-Length: 2\r\n\r\nok";
                 let _ = socket.write_all(resp.as_bytes()).await;
             } else if first_line.starts_with("POST /api/quit") {
-                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
                 let _ = socket.write_all(resp.as_bytes()).await;
                 std::process::exit(0);
             } else if first_line.starts_with("POST /api/ui_closed") {
                 let closed_at = now_epoch_ms();
-                let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+                let resp = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok";
                 let _ = socket.write_all(resp.as_bytes()).await;
                 tokio::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_secs(3)).await;
@@ -199,6 +218,24 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                         std::process::exit(0);
                     }
                 });
+            } else if first_line.starts_with("POST /api/stop") {
+                request_scan_stop();
+                let json = serde_json::json!({
+                    "ok": true,
+                    "stopped": true,
+                    "message": "Stopping search..."
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\n\
+                     Content-Type: application/json\r\n\
+                     Cache-Control: no-store\r\n\
+                     Connection: close\r\n\
+                     Content-Length: {}\r\n\r\n{}",
+                    json.len(),
+                    json
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
             } else if first_line.starts_with("POST /api/clean") {
                 let removed = QueryCache::purge_disk();
                 let json = serde_json::json!({
@@ -211,6 +248,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                     "HTTP/1.1 200 OK\r\n\
                      Content-Type: application/json\r\n\
                      Cache-Control: no-store\r\n\
+                     Connection: close\r\n\
                      Content-Length: {}\r\n\r\n{}",
                     json.len(),
                     json
@@ -231,6 +269,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                                 "HTTP/1.1 200 OK\r\n\
                                  Content-Type: application/json\r\n\
                                  Cache-Control: no-store\r\n\
+                                 Connection: close\r\n\
                                  Content-Length: {}\r\n\r\n{}",
                                 json.len(),
                                 json
@@ -243,6 +282,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                             let resp = format!(
                                 "HTTP/1.1 400 Bad Request\r\n\
                                  Content-Type: application/json\r\n\
+                                 Connection: close\r\n\
                                  Content-Length: {}\r\n\r\n{}",
                                 err_json.len(),
                                 err_json
@@ -257,6 +297,7 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                         let resp = format!(
                             "HTTP/1.1 400 Bad Request\r\n\
                              Content-Type: application/json\r\n\
+                             Connection: close\r\n\
                              Content-Length: {}\r\n\r\n{}",
                             err_json.len(),
                             err_json
@@ -265,9 +306,10 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                     }
                 }
             } else {
-                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                let resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
                 let _ = socket.write_all(resp.as_bytes()).await;
             }
+            let _ = socket.shutdown().await;
         });
     }
 }
@@ -300,6 +342,9 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         context_keywords,
         emails,
         phones,
+        phone_country_code: req.phone_country_code,
+        email_scope: req.email_scope,
+        phone_scope: req.phone_scope,
         auto_handles: true,
         strict_context: req.strict_context,
     };
@@ -312,7 +357,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     let open_google = req.browser_mode == "open_google";
     let incognito = req.browser_mode == "incognito";
     let expected_tabs = if open_google || incognito {
-        dorks.len().min(5)
+        dorks.len().min(MAX_BROWSER_DORK_TABS)
     } else {
         0
     };
@@ -322,18 +367,18 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         &req.browser_mode,
         expected_tabs,
         if open_google {
-            "Opening Google tabs — keep them open until scanning completes..."
+            "Opening Google tabs for Name, Email & Phone — keep them open until scanning completes..."
         } else if incognito {
             "Opening Incognito tabs — keep them open and check if Google asks to Verify Human..."
         } else {
-            "Scanning 18 public datasets in background..."
+            "Scanning 18 public datasets and web dorks in background..."
         },
     );
 
     let companion_task = if open_google || incognito {
         let listener = bind_companion_listener(DEFAULT_COMPANION_PORT).await?;
         Some(tokio::spawn(async move {
-            accept_companion_results(listener, DEFAULT_COMPANION_PORT, expected_tabs, 70)
+            accept_companion_results(listener, DEFAULT_COMPANION_PORT, expected_tabs, 120)
                 .await
                 .unwrap_or_default()
         }))
@@ -344,7 +389,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     if open_google || incognito {
         let google_urls: Vec<String> = dorks
             .iter()
-            .take(5)
+            .take(MAX_BROWSER_DORK_TABS)
             .map(|dork| {
                 let encoded: String =
                     url::form_urlencoded::byte_serialize(dork.query.as_bytes()).collect();
@@ -363,21 +408,30 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     } else {
         effective_max
     };
-    let osint_fut = run_direct_osint_sweep(&target);
+    let osint_fut = async {
+        tokio::select! {
+            hits = run_direct_osint_sweep(&target) => hits,
+            _ = wait_until_cancelled() => Vec::new(),
+        }
+    };
     let dork_fut = async {
         let mut hits_out = Vec::new();
-        let mut skip_remaining = false;
         for dork in &dorks {
-            if skip_remaining {
+            if is_scan_cancelled() {
                 break;
             }
-            match search_engine.search(dork, bg_max).await {
-                Ok(mut hits) => hits_out.append(&mut hits),
-                Err(err) => {
+            let search_res = tokio::select! {
+                res = search_engine.search(dork, bg_max) => Some(res),
+                _ = wait_until_cancelled() => None,
+            };
+            match search_res {
+                Some(Ok(mut hits)) => hits_out.append(&mut hits),
+                Some(Err(err)) => {
                     if err.to_string().contains("HUMAN_VERIFICATION_REQUIRED") {
-                        skip_remaining = true;
+                        break;
                     }
                 }
+                None => break,
             }
         }
         hits_out
@@ -396,12 +450,16 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     all_raw_results.append(&mut dork_hits);
     all_raw_results.append(&mut companion_hits);
 
+    let was_stopped = is_scan_cancelled();
+
     // 4. Stage-2 Email Pivot (Public Google Calendar .ics, Gravatar, OpenPGP)
-    let mut stage2_hits = run_second_stage_email_pivot(&all_raw_results, &target).await;
-    all_raw_results.append(&mut stage2_hits);
+    if !was_stopped {
+        let mut stage2_hits = run_second_stage_email_pivot(&all_raw_results, &target).await;
+        all_raw_results.append(&mut stage2_hits);
+    }
 
     let raw_hits_count = all_raw_results.len();
-    let findings = analyze_results(all_raw_results, &target, req.deep_verify).await;
+    let findings = analyze_results(all_raw_results, &target, req.deep_verify && !was_stopped).await;
     mark_scan_finished();
 
     let high_risk = findings
@@ -459,6 +517,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         target_label: target.display_label(),
         engine_name: search_engine.name().to_string(),
         raw_hits_count,
+        stopped: was_stopped,
         dorks,
         findings,
         summary: UiSummaryStats {
@@ -622,8 +681,31 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     .form-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-      gap: 1rem;
+      grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+      gap: 1.15rem;
+    }
+
+    .phone-row {
+      display: flex;
+      gap: 0.45rem;
+      width: 100%;
+    }
+
+    .cc-select {
+      width: 126px !important;
+      flex-shrink: 0;
+      padding-inline: 0.55rem !important;
+      font-size: 0.86rem !important;
+    }
+
+    .scope-select {
+      margin-block-start: 0.25rem;
+      min-height: 36px !important;
+      padding: 0.35rem 0.65rem !important;
+      font-size: 0.78rem !important;
+      color: #d4d4d4 !important;
+      background: #050505 !important;
+      border-color: #242424 !important;
     }
 
     .field {
@@ -852,6 +934,23 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     .btn-ghost:hover {
       color: #ffffff;
       border-color: #525252;
+    }
+
+    .btn-danger {
+      background: #160708;
+      color: #f87171;
+      border: 1px solid #991b1b;
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      background: #260b0d;
+      color: #fca5a5;
+      border-color: #ef4444;
+    }
+
+    .btn-danger:disabled {
+      opacity: 0.55;
+      cursor: wait;
     }
 
     .status-bar {
@@ -1139,7 +1238,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
           <fieldset>
             <legend>Identity &amp; Context</legend>
-            <p class="sub-note">Enter at least one of <strong>Name</strong>, <strong>Email</strong>, or <strong>Phone Number</strong>. Add <strong>Context</strong> to narrow common names.</p>
+            <p class="sub-note">Enter any combination of <strong>Name</strong>, <strong>Email / Gmail</strong>, or <strong>Phone Number</strong> — each identifier is searched separately with targeted Google dorks and public APIs.</p>
 
             <div class="form-grid">
               <div class="field">
@@ -1158,8 +1257,23 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               </div>
 
               <div class="field">
-                <label for="email">Email</label>
-                <span id="email-hint" class="hint">Format: name@example.com</span>
+                <label for="context">Context</label>
+                <span id="context-hint" class="hint">College, city, or company (comma-separated)</span>
+                <input
+                  type="text"
+                  id="context"
+                  name="context"
+                  autocomplete="off"
+                  autocorrect="off"
+                  spellcheck="false"
+                  enterkeyhint="next"
+                  aria-describedby="context-hint"
+                >
+              </div>
+
+              <div class="field">
+                <label for="email">Email / Gmail</label>
+                <span id="email-hint" class="hint">Searched separately across web, files &amp; APIs</span>
                 <input
                   type="email"
                   id="email"
@@ -1172,6 +1286,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                   aria-describedby="email-hint"
                   data-error="email-error"
                 >
+                <select id="email-scope" name="email_scope" class="scope-select" aria-label="Email and Gmail leak search scope">
+                  <option value="all_associated" selected>Find all Gmail &amp; email leaks associated with Name</option>
+                  <option value="target_only">Only search instances where entered Gmail / email is leaked</option>
+                </select>
                 <div id="email-error" class="error-msg">
                   <span role="img" aria-label="Error">Error:</span> Enter a valid email address.
                 </div>
@@ -1179,32 +1297,51 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
               <div class="field">
                 <label for="phone">Phone Number</label>
-                <span id="phone-hint" class="hint">Digits or international format</span>
-                <input
-                  type="tel"
-                  id="phone"
-                  name="phone"
-                  autocomplete="off"
-                  autocorrect="off"
-                  spellcheck="false"
-                  enterkeyhint="next"
-                  aria-describedby="phone-hint"
-                >
-              </div>
-
-              <div class="field">
-                <label for="context">Context</label>
-                <span id="context-hint" class="hint">College, city, or company (comma-separated)</span>
-                <input
-                  type="text"
-                  id="context"
-                  name="context"
-                  autocomplete="off"
-                  autocorrect="off"
-                  spellcheck="false"
-                  enterkeyhint="done"
-                  aria-describedby="context-hint"
-                >
+                <span id="phone-hint" class="hint">Searches both with (+91) &amp; without country code</span>
+                <div class="phone-row">
+                  <select id="phone-cc" name="phone_country_code" class="cc-select" aria-label="Phone country code">
+                    <option value="+91" selected>+91 (IN)</option>
+                    <option value="+1">+1 (US/CA)</option>
+                    <option value="+44">+44 (UK)</option>
+                    <option value="+61">+61 (AU)</option>
+                    <option value="+49">+49 (DE)</option>
+                    <option value="+33">+33 (FR)</option>
+                    <option value="+971">+971 (UAE)</option>
+                    <option value="+65">+65 (SG)</option>
+                    <option value="+81">+81 (JP)</option>
+                    <option value="+86">+86 (CN)</option>
+                    <option value="+55">+55 (BR)</option>
+                    <option value="+7">+7 (RU)</option>
+                    <option value="+39">+39 (IT)</option>
+                    <option value="+34">+34 (ES)</option>
+                    <option value="+31">+31 (NL)</option>
+                    <option value="+41">+41 (CH)</option>
+                    <option value="+46">+46 (SE)</option>
+                    <option value="+60">+60 (MY)</option>
+                    <option value="+62">+62 (ID)</option>
+                    <option value="+63">+63 (PH)</option>
+                    <option value="+92">+92 (PK)</option>
+                    <option value="+880">+880 (BD)</option>
+                    <option value="+94">+94 (LK)</option>
+                    <option value="+977">+977 (NP)</option>
+                    <option value="+27">+27 (ZA)</option>
+                    <option value="+234">+234 (NG)</option>
+                  </select>
+                  <input
+                    type="tel"
+                    id="phone"
+                    name="phone"
+                    autocomplete="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    enterkeyhint="done"
+                    aria-describedby="phone-hint"
+                  >
+                </div>
+                <select id="phone-scope" name="phone_scope" class="scope-select" aria-label="Phone number leak search scope">
+                  <option value="target_only" selected>Only check if entered phone is leaked (skip other numbers)</option>
+                  <option value="all_associated">Find entered phone + other phone numbers for Name</option>
+                </select>
               </div>
             </div>
           </fieldset>
@@ -1271,9 +1408,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             <button type="reset" id="reset-btn" class="btn btn-ghost">
               Reset
             </button>
-            <button type="submit" id="submit-btn" class="btn btn-primary">
-              Search Footprint
-            </button>
+            <div style="display:flex;align-items:center;gap:0.65rem;">
+              <button type="button" id="stop-btn" class="btn btn-danger" hidden>
+                Stop Search
+              </button>
+              <button type="submit" id="submit-btn" class="btn btn-primary">
+                Search Footprint
+              </button>
+            </div>
           </div>
         </form>
       </search>
@@ -1284,9 +1426,14 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <span id="verify-alert-body">Please check your Private / Incognito browser tabs and complete Google's "Verify you are human" check. Do NOT close those tabs until complete.</span>
     </div>
 
-    <div id="status-bar" class="status-bar" role="status" aria-live="polite">
-      <div class="spinner" aria-hidden="true"></div>
-      <span id="status-text">Scanning public datasets and syncing multi-page Google results...</span>
+    <div id="status-bar" class="status-bar" role="status" aria-live="polite" style="justify-content:space-between;">
+      <div style="display:flex;align-items:center;gap:0.75rem;">
+        <div class="spinner" aria-hidden="true"></div>
+        <span id="status-text">Scanning public datasets and syncing multi-page Google results...</span>
+      </div>
+      <button type="button" id="status-stop-btn" class="btn btn-danger" style="min-height:34px;padding:0.3rem 0.85rem;font-size:0.78rem;flex-shrink:0;">
+        Stop Search
+      </button>
     </div>
 
     <section id="results-section" class="card" hidden aria-labelledby="results-heading">
@@ -1340,11 +1487,13 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       </div>
 
       <div class="table-toolbar">
-        <div class="filter-pills" role="group" aria-label="Filter findings by risk">
+        <div class="filter-pills" role="group" aria-label="Filter findings by risk or leak type">
           <button type="button" class="pill-btn" data-filter="ALL" aria-pressed="true">All</button>
           <button type="button" class="pill-btn" data-filter="High" aria-pressed="false">High Risk</button>
           <button type="button" class="pill-btn" data-filter="Medium" aria-pressed="false">Medium Risk</button>
           <button type="button" class="pill-btn" data-filter="Low" aria-pressed="false">Low Risk</button>
+          <button type="button" class="pill-btn" data-filter="EMAIL" aria-pressed="false">Email Leaks</button>
+          <button type="button" class="pill-btn" data-filter="PHONE" aria-pressed="false">Phone Leaks</button>
         </div>
         <div style="min-width:220px;">
           <label for="table-filter-input" class="visually-hidden">Filter findings</label>
@@ -1383,13 +1532,19 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const form = document.getElementById('scan-form');
       const nameInput = document.getElementById('full-name');
       const emailInput = document.getElementById('email');
+      const emailScopeSelect = document.getElementById('email-scope');
       const phoneInput = document.getElementById('phone');
+      const phoneCcSelect = document.getElementById('phone-cc');
+      const phoneHint = document.getElementById('phone-hint');
+      const phoneScopeSelect = document.getElementById('phone-scope');
       const contextInput = document.getElementById('context');
       const pagesSelect = document.getElementById('pages');
       const strictContextInput = document.getElementById('strict-context');
       const deepVerifyInput = document.getElementById('deep-verify');
       const identityAlert = document.getElementById('identity-required-error');
       const submitBtn = document.getElementById('submit-btn');
+      const stopBtn = document.getElementById('stop-btn');
+      const statusStopBtn = document.getElementById('status-stop-btn');
       const purgeBtn = document.getElementById('purge-btn');
       const statusBar = document.getElementById('status-bar');
       const statusText = document.getElementById('status-text');
@@ -1405,6 +1560,46 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       let activeRiskFilter = 'ALL';
       let isScanningNow = false;
       let lastIncognitoState = '';
+      let emailScopeManuallySet = false;
+
+      function updatePhoneHint() {
+        const cc = phoneCcSelect ? phoneCcSelect.value : '+91';
+        if (phoneHint) {
+          phoneHint.textContent = `Searches both with (${cc}) & without country code`;
+        }
+      }
+      if (phoneCcSelect) {
+        phoneCcSelect.addEventListener('change', updatePhoneHint);
+      }
+      updatePhoneHint();
+
+      if (emailScopeSelect) {
+        emailScopeSelect.addEventListener('change', () => {
+          emailScopeManuallySet = true;
+        });
+      }
+
+      emailInput.addEventListener('input', () => {
+        if (!emailScopeManuallySet && emailScopeSelect) {
+          emailScopeSelect.value =
+            emailInput.value.trim().length > 0 ? 'target_only' : 'all_associated';
+        }
+      });
+
+      async function triggerStopSearch() {
+        if (!isScanningNow) return;
+        stopBtn.disabled = true;
+        statusStopBtn.disabled = true;
+        stopBtn.textContent = 'Stopping...';
+        statusStopBtn.textContent = 'Stopping...';
+        statusText.textContent = 'Stopping search and finalizing collected results...';
+        try {
+          await fetch('/api/stop', { method: 'POST' });
+        } catch (_) {}
+      }
+
+      stopBtn.addEventListener('click', triggerStopSearch);
+      statusStopBtn.addEventListener('click', triggerStopSearch);
 
       function updatePrecautionText() {
         const mode = document.querySelector('input[name="browser_mode"]:checked')?.value || 'open_google';
@@ -1581,7 +1776,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       form.addEventListener('reset', () => {
         identityAlert.classList.remove('visible');
+        emailScopeManuallySet = false;
         setTimeout(() => {
+          updatePhoneHint();
           document.querySelectorAll('input, select, textarea').forEach((el) => {
             el.classList.remove('user-invalid-fallback');
             syncAria(el);
@@ -1642,16 +1839,21 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         isScanningNow = true;
         submitBtn.disabled = true;
+        stopBtn.hidden = false;
+        stopBtn.disabled = false;
+        stopBtn.textContent = 'Stop Search';
+        statusStopBtn.disabled = false;
+        statusStopBtn.textContent = 'Stop Search';
         statusBar.classList.add('active');
         if (browserMode === 'open_google') {
           statusText.textContent =
-            'Opening Google Search tabs (Faster) — do NOT close opened tabs until sync finishes...';
+            'Opening Google Search tabs for Name, Email & Phone — do NOT close opened tabs until sync finishes...';
         } else if (browserMode === 'incognito') {
           statusText.textContent =
             'Opening Incognito Google Search tabs (Private) — do NOT close tabs; watch for any Verify Human check...';
         } else {
           statusText.textContent =
-            'Scanning 18 public datasets in background...';
+            'Scanning 18 public datasets and web dorks in background...';
         }
 
         const scanStartedAt = Date.now();
@@ -1692,6 +1894,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             aliases: '',
             email: emailInput.value.trim(),
             phone: phoneInput.value.trim(),
+            phone_country_code: phoneCcSelect ? phoneCcSelect.value : '+91',
+            email_scope: emailScopeSelect ? emailScopeSelect.value : 'all_associated',
+            phone_scope: phoneScopeSelect ? phoneScopeSelect.value : 'target_only',
             context: contextInput.value.trim(),
             strict_context: strictContextInput.checked,
             browser_mode: browserMode,
@@ -1722,6 +1927,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           if (statusPoller) clearInterval(statusPoller);
           verifyAlert.classList.remove('active');
           submitBtn.disabled = false;
+          stopBtn.hidden = true;
+          stopBtn.disabled = false;
+          stopBtn.textContent = 'Stop Search';
+          statusStopBtn.disabled = false;
+          statusStopBtn.textContent = 'Stop Search';
           statusBar.classList.remove('active');
         }
       });
@@ -1765,8 +1975,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       function renderReport(data) {
         resultsSection.hidden = false;
+        const stopBadge = data.stopped ? ' · Stopped early by user' : '';
         document.getElementById('results-subtitle').textContent =
-          `${data.target_label} · ${data.raw_hits_count} raw hits analyzed`;
+          `${data.target_label} · ${data.raw_hits_count} raw hits analyzed${stopBadge}`;
 
         document.getElementById('stat-total').textContent = data.summary.total;
         document.getElementById('stat-high').textContent = data.summary.high_risk;
@@ -1788,7 +1999,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         const queryFilter = filterInput.value.trim().toLowerCase();
         const filtered = currentReportData.findings.filter((f) => {
-          if (activeRiskFilter !== 'ALL' && f.risk_level !== activeRiskFilter) {
+          if (activeRiskFilter === 'EMAIL') {
+            if (!(f.pii_leaks || []).some((l) => l && l.Email)) return false;
+          } else if (activeRiskFilter === 'PHONE') {
+            if (!(f.pii_leaks || []).some((l) => l && l.Phone)) return false;
+          } else if (activeRiskFilter !== 'ALL' && f.risk_level !== activeRiskFilter) {
             return false;
           }
           if (!queryFilter) return true;

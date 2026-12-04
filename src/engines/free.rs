@@ -1,7 +1,8 @@
 use crate::dorks::ScanTarget;
 use crate::engines::searxng::SearxngSearch;
 use crate::engines::SearchEngine;
-use crate::models::{DorkCategory, DorkQuery, RawSearchResult};
+use crate::listener::is_scan_cancelled;
+use crate::models::{DorkCategory, DorkQuery, LeakScope, RawSearchResult};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use once_cell::sync::Lazy;
@@ -320,6 +321,9 @@ impl SearchEngine for FreeSearchEngine {
     }
 
     async fn search(&self, dork: &DorkQuery, max_results: usize) -> Result<Vec<RawSearchResult>> {
+        if is_scan_cancelled() {
+            return Ok(Vec::new());
+        }
         let mut combined_hits = Vec::new();
 
         // 1. If a SearXNG instance is configured, query SearXNG (JSON or HTML) first
@@ -332,8 +336,15 @@ impl SearchEngine for FreeSearchEngine {
             }
         }
 
-        // 2. Polite 1.8s delay between HTML SERP queries
-        tokio::time::sleep(Duration::from_millis(1800)).await;
+        if is_scan_cancelled() {
+            return Ok(combined_hits);
+        }
+
+        // 2. Polite 1.5s delay between HTML SERP queries
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if is_scan_cancelled() {
+            return Ok(combined_hits);
+        }
 
         match self.search_ddg_html(dork, max_results).await {
             Ok(mut ddg_hits) => {
@@ -722,6 +733,103 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
                 }
             }
         }
+
+        // 1e. Reddit, HackerNews & Internet Archive sweeps for exact email
+        if let Ok(resp) = client
+            .get("https://www.reddit.com/search.json")
+            .query(&[("q", quoted_email.as_str()), ("limit", "5")])
+            .send()
+            .await
+        {
+            if let Ok(listing) = resp.json::<RedditListing>().await {
+                if let Some(data) = listing.data {
+                    for child in data.children {
+                        let Some(post) = child.data else { continue };
+                        let Some(permalink) = post.permalink else {
+                            continue;
+                        };
+                        results.push(RawSearchResult {
+                            title: format!(
+                                "[Reddit Post Exposing Email {}] {}",
+                                email,
+                                post.title.unwrap_or_default()
+                            ),
+                            url: format!("https://www.reddit.com{}", permalink),
+                            snippet: format!(
+                                "Email {} mentioned on Reddit: {}",
+                                email,
+                                post.selftext
+                                    .unwrap_or_default()
+                                    .chars()
+                                    .take(200)
+                                    .collect::<String>()
+                            ),
+                            category: DorkCategory::ContactAndPii,
+                            dork_used: format!("Reddit Email API: {}", email),
+                            engine: "Reddit Public JSON".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = client
+            .get("https://hn.algolia.com/api/v1/search")
+            .query(&[
+                ("query", quoted_email.as_str()),
+                ("hitsPerPage", "5"),
+                ("advancedSyntax", "true"),
+            ])
+            .send()
+            .await
+        {
+            if let Ok(parsed) = resp.json::<HnSearchResp>().await {
+                for hit in parsed.hits {
+                    let hn_link = format!("https://news.ycombinator.com/item?id={}", hit.object_id);
+                    let url = hit.url.unwrap_or_else(|| hn_link.clone());
+                    let title = hit
+                        .title
+                        .or(hit.story_title)
+                        .unwrap_or_else(|| format!("HN Item #{}", hit.object_id));
+                    results.push(RawSearchResult {
+                        title: format!("[Hacker News Exposing Email {}] {}", email, title),
+                        url,
+                        snippet: format!(
+                            "Email {} found on Hacker News: {}",
+                            email,
+                            hit.comment_text.unwrap_or_default().chars().take(200).collect::<String>()
+                        ),
+                        category: DorkCategory::ContactAndPii,
+                        dork_used: format!("HN Algolia Email API: {}", email),
+                        engine: "Hacker News API".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Ok(resp) = client
+            .get("https://archive.org/advancedsearch.php")
+            .query(&[("q", quoted_email.as_str()), ("output", "json"), ("rows", "5")])
+            .send()
+            .await
+        {
+            if let Ok(parsed) = resp.json::<ArchiveResp>().await {
+                if let Some(body) = parsed.response {
+                    for doc in body.docs {
+                        let Some(id) = doc.identifier else { continue };
+                        let title = doc.title.unwrap_or_else(|| id.clone());
+                        results.push(RawSearchResult {
+                            title: format!("[Internet Archive Exposing Email {}] {}", email, title),
+                            url: format!("https://archive.org/details/{}", id),
+                            snippet: format!("Archived item referencing email {}: {}", email, title),
+                            category: DorkCategory::ContactAndPii,
+                            dork_used: format!("Archive.org Email API: {}", email),
+                            engine: "Internet Archive API".to_string(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // Pivot on any GitHub user discovered via `--email` to also list their repositories!
@@ -754,7 +862,11 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
     }
 
     // 2. Phone-based OSINT sweeps across GitHub Issues, Reddit, HackerNews & Internet Archive
-    for phone in target.phone_variants().into_iter().take(2) {
+    //    Checks both without-country-code and with-country-code variants!
+    for phone in target.phone_variants().into_iter().take(4) {
+        if is_scan_cancelled() {
+            break;
+        }
         let quoted_phone = format!("\"{}\"", phone);
 
         // GitHub Issues/PRs mentioning the phone number
@@ -817,6 +929,66 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
                             category: DorkCategory::ContactAndPii,
                             dork_used: format!("Reddit Phone API: {}", phone),
                             engine: "Reddit Public JSON".to_string(),
+                        });
+                    }
+                }
+            }
+        }
+
+        // HackerNews Algolia posts/comments mentioning the phone number
+        if let Ok(resp) = client
+            .get("https://hn.algolia.com/api/v1/search")
+            .query(&[
+                ("query", quoted_phone.as_str()),
+                ("hitsPerPage", "5"),
+                ("advancedSyntax", "true"),
+            ])
+            .send()
+            .await
+        {
+            if let Ok(parsed) = resp.json::<HnSearchResp>().await {
+                for hit in parsed.hits {
+                    let hn_link = format!("https://news.ycombinator.com/item?id={}", hit.object_id);
+                    let url = hit.url.unwrap_or_else(|| hn_link.clone());
+                    let title = hit
+                        .title
+                        .or(hit.story_title)
+                        .unwrap_or_else(|| format!("HN Item #{}", hit.object_id));
+                    results.push(RawSearchResult {
+                        title: format!("[Hacker News Exposing Phone {}] {}", phone, title),
+                        url,
+                        snippet: format!(
+                            "Phone {} found on Hacker News: {}",
+                            phone,
+                            hit.comment_text.unwrap_or_default().chars().take(200).collect::<String>()
+                        ),
+                        category: DorkCategory::ContactAndPii,
+                        dork_used: format!("HN Algolia Phone API: {}", phone),
+                        engine: "Hacker News API".to_string(),
+                    });
+                }
+            }
+        }
+
+        // Internet Archive documents mentioning the phone number
+        if let Ok(resp) = client
+            .get("https://archive.org/advancedsearch.php")
+            .query(&[("q", quoted_phone.as_str()), ("output", "json"), ("rows", "5")])
+            .send()
+            .await
+        {
+            if let Ok(parsed) = resp.json::<ArchiveResp>().await {
+                if let Some(body) = parsed.response {
+                    for doc in body.docs {
+                        let Some(id) = doc.identifier else { continue };
+                        let title = doc.title.unwrap_or_else(|| id.clone());
+                        results.push(RawSearchResult {
+                            title: format!("[Internet Archive Exposing Phone {}] {}", phone, title),
+                            url: format!("https://archive.org/details/{}", id),
+                            snippet: format!("Archived item referencing phone {}: {}", phone, title),
+                            category: DorkCategory::ContactAndPii,
+                            dork_used: format!("Archive.org Phone API: {}", phone),
+                            engine: "Internet Archive API".to_string(),
                         });
                     }
                 }
@@ -2340,6 +2512,9 @@ pub async fn run_second_stage_email_pivot(
     existing_results: &[RawSearchResult],
     target: &ScanTarget,
 ) -> Vec<RawSearchResult> {
+    if is_scan_cancelled() || target.email_scope == LeakScope::TargetOnly {
+        return Vec::new();
+    }
     let email_re =
         Regex::new(r"(?i)\b[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,10}\b").expect("Valid email regex");
     let mut discovered_emails: Vec<String> = Vec::new();

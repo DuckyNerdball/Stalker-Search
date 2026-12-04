@@ -103,13 +103,71 @@
   }
 
   function isExplicitNoResultsPage(doc) {
-    const main = doc.querySelector("#search, #rso, #topstuff, #main");
-    if (!main) return false;
-    const txt = (main.textContent || "").toLowerCase();
+    // Only inspect Google's top/bottom notice banners — never match words inside organic search snippets!
+    const notices = doc.querySelectorAll("#topstuff, #ofr, .card-section");
+    for (const el of notices) {
+      const txt = (el.textContent || "").toLowerCase();
+      if (
+        txt.includes("did not match any documents") ||
+        txt.includes("no results found for")
+      ) {
+        return true;
+      }
+    }
+    const rsoHasHeadings = Boolean(doc.querySelector("#rso h3, #search h3"));
+    if (!rsoHasHeadings) {
+      const main = doc.querySelector("#search, #main");
+      const txt = main ? (main.textContent || "").toLowerCase() : "";
+      if (txt.includes("did not match any documents")) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isGoogleRedirectInterstitial(doc) {
+    // A real Google Search results (or no-results) page always contains #search, #topstuff, #rso, or #center_col.
+    // Only treat bare JS/redirect interstitial shells (which lack all SERP containers) as interstitials!
+    if (doc.querySelector("#search, #topstuff, #rso, #center_col")) {
+      return false;
+    }
+    const bodyTxt = ((doc.body && doc.body.textContent) || "").toLowerCase();
     return (
-      txt.includes("did not match any documents") ||
-      txt.includes("no results found for")
+      bodyTxt.includes("having trouble accessing google search") ||
+      bodyTxt.includes("if you are not redirected") ||
+      bodyTxt.includes("enable javascript to continue")
     );
+  }
+
+  async function confirmScanStopped(reply) {
+    if (reply && reply.ok) {
+      return (reply.text || "").includes("stalker_stopped");
+    }
+    // Never stop on a single transient socket error — confirm with 2 bridge_ping checks
+    for (let i = 0; i < 2; i++) {
+      await new Promise((r) => setTimeout(r, 350));
+      const ping = await sendToBackground({ action: "bridge_ping" });
+      if (ping && ping.ok) {
+        if ((ping.text || "").includes("stalker_stopped")) return true;
+        if ((ping.text || "").trim() === "stalker_pong") return false;
+      }
+    }
+    return true;
+  }
+
+  async function sendFeedWithRetry(payload) {
+    let lastReply = { ok: false, status: 0, text: "" };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const reply = await sendToBackground({ action: "bridge_feed", payload });
+      lastReply = reply || lastReply;
+      if (lastReply.ok && (lastReply.text || "").trim() === "stalker_received_ok") {
+        return lastReply;
+      }
+      if (attempt < 2) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
+    return lastReply;
   }
 
   function postStatus(statusType, message, page, hits) {
@@ -390,6 +448,7 @@
   }
 
   function extractResultsFromDoc(doc, seenUrls) {
+    if (isExplicitNoResultsPage(doc)) return [];
     const pageResults = [];
     const root = doc.querySelector("#rso, #search, #main") || doc;
 
@@ -522,9 +581,15 @@
   }
 
   async function waitForPageResults(seenUrls) {
+    if (isExplicitNoResultsPage(document)) {
+      return { hits: [], interstitial: false, noResults: true };
+    }
+    if (isGoogleRedirectInterstitial(document)) {
+      return { hits: [], interstitial: true, noResults: false };
+    }
     let hits = extractResultsFromDoc(document, seenUrls);
-    if (hits.length > 0 || isExplicitNoResultsPage(document)) {
-      return hits;
+    if (hits.length > 0) {
+      return { hits, interstitial: false, noResults: false };
     }
 
     createOrUpdateHud({
@@ -534,19 +599,25 @@
       mode: "scanning",
     });
 
-    // Poll up to 4.5 seconds (at fast 250ms intervals) for lazy-hydrated / streaming Google SERPs
-    for (let attempt = 0; attempt < 18; attempt++) {
+    // Poll up to 5 seconds (at 250ms intervals) for lazy-hydrated / background-tab Google SERPs
+    for (let attempt = 0; attempt < 20; attempt++) {
       await new Promise((r) => setTimeout(r, 250));
-      if (isCaptchaOrVerifyPage(document) || isExplicitNoResultsPage(document)) {
+      if (isExplicitNoResultsPage(document)) {
+        return { hits: [], interstitial: false, noResults: true };
+      }
+      if (isGoogleRedirectInterstitial(document)) {
+        return { hits: [], interstitial: true, noResults: false };
+      }
+      if (isCaptchaOrVerifyPage(document)) {
         break;
       }
       hits = extractResultsFromDoc(document, seenUrls);
       if (hits.length > 0) {
-        return hits;
+        return { hits, interstitial: false, noResults: false };
       }
     }
 
-    return hits;
+    return { hits, interstitial: false, noResults: isExplicitNoResultsPage(document) };
   }
 
   async function crawlFromCurrentTab(startPageNum) {
@@ -558,7 +629,23 @@
 
     setScanningGuard(true);
 
-    let firstHits = await waitForPageResults(seenUrls);
+    const waitRes = await waitForPageResults(seenUrls);
+    if (waitRes.interstitial) {
+      setScanningGuard(false);
+      return { navigated: true };
+    }
+    if (waitRes.noResults) {
+      return {
+        navigated: false,
+        allResults: [],
+        pagesScanned: 1,
+        visitedUrls,
+        interruptedByCaptcha: false,
+        needsRealNavTo: null,
+        stoppedByUser: false,
+      };
+    }
+    const firstHits = waitRes.hits;
 
     // If page still has 0 results and isn't explicitly udm=14 yet, try navigating once to classic Web tab
     if (firstHits.length === 0 && !isExplicitNoResultsPage(document)) {
@@ -585,6 +672,7 @@
         visitedUrls,
         interruptedByCaptcha: false,
         needsRealNavTo: null,
+        stoppedByUser: false,
       };
     }
 
@@ -597,16 +685,28 @@
         "Keep this tab open until syncing finishes. Searched URLs will be cleared from history automatically.",
       mode: "scanning",
     });
-    await postStatus(
+    const initialSt = await postStatus(
       "crawling",
       `Scanning Google Page ${pageNum} (${allResults.length} results)`,
       pageNum,
       allResults.length
     );
+    if (await confirmScanStopped(initialSt)) {
+      return {
+        navigated: false,
+        allResults,
+        pagesScanned: 1,
+        visitedUrls,
+        interruptedByCaptcha: false,
+        needsRealNavTo: null,
+        stoppedByUser: true,
+      };
+    }
 
     let interruptedByCaptcha = false;
     let needsRealNavTo = null;
     let pagesScannedHere = 1;
+    let stoppedByUser = false;
 
     while (nextUrl && pageNum < MAX_GOOGLE_PAGES) {
       const candidateNextUrl = nextUrl;
@@ -618,12 +718,16 @@
         subtext: "Crawling additional Google pages. Do not close this tab yet.",
         mode: "scanning",
       });
-      await postStatus(
+      const stepSt = await postStatus(
         "crawling",
         `Scanning Google Page ${candidatePage} (${allResults.length} results so far)`,
         candidatePage,
         allResults.length
       );
+      if (await confirmScanStopped(stepSt)) {
+        stoppedByUser = true;
+        break;
+      }
 
       await new Promise((r) => setTimeout(r, 550));
 
@@ -667,6 +771,7 @@
       visitedUrls,
       interruptedByCaptcha,
       needsRealNavTo,
+      stoppedByUser,
     };
   }
 
@@ -704,15 +809,22 @@
           "Google requested human verification in this window. Complete the check here (do NOT close this tab), or switch to 'Open Google Search (Faster)' mode.",
         mode: "warn",
       });
-      const notifyVerify = () =>
-        postStatus(
+      let verifyTimer = null;
+      const notifyVerify = async () => {
+        const rep = await postStatus(
           "human_verify_needed",
           "Google requires human verification in the opened browser tab. Complete it there to continue.",
           startPageNum,
           0
         );
+        if (await confirmScanStopped(rep)) {
+          if (verifyTimer) clearInterval(verifyTimer);
+          scrubSearchedUrls([window.location.href], query);
+          sendToBackground({ action: "close_tab" });
+        }
+      };
       await notifyVerify();
-      setInterval(notifyVerify, 5000);
+      verifyTimer = setInterval(notifyVerify, 5000);
       return;
     }
 
@@ -721,7 +833,32 @@
       return;
     }
 
-    const { allResults, pagesScanned, visitedUrls, interruptedByCaptcha, needsRealNavTo } = res;
+    const {
+      allResults,
+      pagesScanned,
+      visitedUrls,
+      interruptedByCaptcha,
+      needsRealNavTo,
+      stoppedByUser,
+    } = res;
+
+    if (stoppedByUser) {
+      setScanningGuard(false);
+      scrubSearchedUrls(visitedUrls, query);
+      createOrUpdateHud({
+        tagText: "CLOSE TAB NOW ✕",
+        headline: "Scan Stopped · Closing Tab...",
+        subtext: "Search URL removed from browser history.",
+        mode: "idle",
+      });
+      setTimeout(() => {
+        sendToBackground({ action: "close_tab" });
+        try {
+          window.close();
+        } catch (_) {}
+      }, 300);
+      return;
+    }
 
     if (interruptedByCaptcha) {
       await postStatus(
@@ -735,10 +872,7 @@
     // If background fetch() was JS-gated by Google, stream current page (`done: false`)
     // and navigate this tab directly to Page N+1!
     if (needsRealNavTo) {
-      await sendToBackground({
-        action: "bridge_feed",
-        payload: { query, results: allResults, done: false },
-      });
+      await sendFeedWithRetry({ query, results: allResults, done: false });
       scrubSearchedUrls(visitedUrls, query);
       setScanningGuard(false);
       window.location.href = needsRealNavTo;
@@ -746,15 +880,17 @@
     }
 
     const diag = allResults.length === 0 ? buildDiagnostics(document) : "";
-    const feedReply = await sendToBackground({
-      action: "bridge_feed",
-      payload: { query, results: allResults, done: true, diag },
+    const feedReply = await sendFeedWithRetry({
+      query,
+      results: allResults,
+      done: true,
+      diag,
     });
 
     setScanningGuard(false);
     scrubSearchedUrls(visitedUrls, query);
 
-    if (feedReply && feedReply.ok) {
+    if (feedReply && feedReply.ok && (feedReply.text || "").trim() === "stalker_received_ok") {
       const isPrivate = api && api.extension && api.extension.inIncognitoContext;
       const historyNote = isPrivate
         ? "Private window used (zero history saved). Auto-closing this tab now..."
@@ -783,7 +919,20 @@
         try {
           window.close();
         } catch (_) {}
-      }, 650);
+      }, 850);
+    } else if (await confirmScanStopped(feedReply)) {
+      createOrUpdateHud({
+        tagText: "CLOSE TAB NOW ✕",
+        headline: "Scan Stopped · Closing Tab...",
+        subtext: "Search URL removed from browser history.",
+        mode: "idle",
+      });
+      setTimeout(() => {
+        sendToBackground({ action: "close_tab" });
+        try {
+          window.close();
+        } catch (_) {}
+      }, 300);
     }
   });
 })();

@@ -25,6 +25,18 @@ impl fmt::Display for EngineKind {
     }
 }
 
+/// Controls whether Email or Phone leak detection checks strictly the user-entered identifier
+/// or discovers all associated Email/Gmail/Phone leaks tied to the target's Name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum LeakScope {
+    /// Only search and flag instances where the specific entered email/phone is leaked
+    #[default]
+    TargetOnly,
+    /// Search the entered email/phone AND discover all other Gmail/email/phone leaks associated with Name
+    AllAssociated,
+}
+
 /// Categories of search dorks used to uncover different kinds of personal exposure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DorkCategory {

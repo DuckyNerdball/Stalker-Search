@@ -1,5 +1,8 @@
-use crate::dorks::ScanTarget;
-use crate::models::{AnalyzedFinding, DorkCategory, PiiLeakType, RawSearchResult, RiskLevel};
+use crate::dorks::{classify_direct_pii_query, ScanTarget};
+use crate::listener::is_scan_cancelled;
+use crate::models::{
+    AnalyzedFinding, DorkCategory, LeakScope, PiiLeakType, RawSearchResult, RiskLevel,
+};
 use futures::stream::{self, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
@@ -14,6 +17,10 @@ use url::Url;
 static EMAIL_REGEX: Lazy<Regex> = Lazy::new(|| {
     Regex::new(r"(?i)(?:\b[a-z0-9._%+-]+|\*{2,})@[a-z0-9.-]+\.[a-z]{2,10}\b")
         .expect("Valid email regex")
+});
+
+static PHONE_CANDIDATE_REGEX: Lazy<Regex> = Lazy::new(|| {
+    Regex::new(r"(?:\+|00)?\d(?:[\s().-]{0,2}\d){6,14}").expect("Valid phone candidate regex")
 });
 
 static PHONE_REGEX: Lazy<Regex> = Lazy::new(|| {
@@ -150,18 +157,29 @@ pub fn matches_full_name_strict(
         }
     }
 
-    // 3. Check explicit user-provided emails
+    // 3. Check explicit user-provided emails (including Gmail dot-insensitivity)
     for email in &target.emails {
         let e_lower = email.trim().to_lowercase();
         if !e_lower.is_empty() && raw_combined.contains(&e_lower) {
             return true;
         }
     }
+    for mat in EMAIL_REGEX.find_iter(&raw_combined) {
+        if target.matches_target_email(mat.as_str()) {
+            return true;
+        }
+    }
 
-    // 4. Check explicit user-provided phone numbers (comparing pure digits so formatting differences don't matter)
-    let combined_digits: String = raw_combined.chars().filter(|c| c.is_ascii_digit()).collect();
-    for norm_phone in target.normalized_phone_digits() {
-        if !norm_phone.is_empty() && combined_digits.contains(&norm_phone) {
+    // 4. Check explicit user-provided phone numbers (both with & without country code)
+    let non_url_text = format!("{} {}", title, snippet);
+    for mat in PHONE_CANDIDATE_REGEX.find_iter(&non_url_text) {
+        let digits: String = mat.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+        if target.matches_phone_digits(&digits) {
+            return true;
+        }
+    }
+    for url_num in url.split(|c: char| !c.is_ascii_digit()) {
+        if target.matches_phone_digits(url_num) {
             return true;
         }
     }
@@ -217,6 +235,8 @@ struct GroupedHit {
     snippet: String,
     categories: Vec<DorkCategory>,
     dorks_matched: Vec<String>,
+    exact_email_dork_verified: bool,
+    exact_phone_dork_verified: bool,
 }
 
 /// Normalizes a URL by stripping common tracking parameters and fragment identifiers.
@@ -319,7 +339,13 @@ pub async fn analyze_results(
     let mut grouped_map: HashMap<String, GroupedHit> = HashMap::new();
 
     for hit in raw_results {
-        if !matches_full_name_strict(&hit.title, &hit.snippet, &hit.url, target) {
+        let (is_email_dork, is_phone_dork) = classify_direct_pii_query(&hit.dork_used, target);
+        let companion_pii_verified =
+            hit.engine == "Browser Companion Bridge" && (is_email_dork || is_phone_dork);
+
+        if !companion_pii_verified
+            && !matches_full_name_strict(&hit.title, &hit.snippet, &hit.url, target)
+        {
             continue;
         }
 
@@ -338,7 +364,16 @@ pub async fn analyze_results(
                 snippet: hit.snippet.clone(),
                 categories: Vec::new(),
                 dorks_matched: Vec::new(),
+                exact_email_dork_verified: false,
+                exact_phone_dork_verified: false,
             });
+
+        if hit.engine == "Browser Companion Bridge" && is_email_dork {
+            entry.exact_email_dork_verified = true;
+        }
+        if hit.engine == "Browser Companion Bridge" && is_phone_dork {
+            entry.exact_phone_dork_verified = true;
+        }
 
         if !entry.categories.contains(&hit.category) {
             entry.categories.push(hit.category);
@@ -419,27 +454,50 @@ async fn evaluate_single_hit(
     let is_protected = is_login_or_waf_protected(&hit.domain) || url_lower.contains("/goto?");
     let is_broker = is_data_broker(&hit.domain);
 
-    if deep_verify && !is_binary_doc && !is_protected {
+    if deep_verify && !is_binary_doc && !is_protected && !is_scan_cancelled() {
         if let Ok(_permit) = semaphore.acquire().await {
-            tokio::time::sleep(Duration::from_millis(350)).await;
-            if let Some(page_body) = fetch_visible_text_safely(client, &hit.canonical_url).await {
-                let body_lower = page_body.to_lowercase();
-                if target
-                    .exact_name_variants()
-                    .iter()
-                    .any(|v| body_lower.contains(&v.to_lowercase()))
+            if !is_scan_cancelled() {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                if let Some(page_body) =
+                    fetch_visible_text_safely(client, &hit.canonical_url).await
                 {
-                    page_verified = true;
+                    let body_lower = page_body.to_lowercase();
+                    let name_on_page = target
+                        .exact_name_variants()
+                        .iter()
+                        .any(|v| body_lower.contains(&v.to_lowercase()));
+                    let email_on_page = target
+                        .emails
+                        .iter()
+                        .any(|e| !e.trim().is_empty() && body_lower.contains(&e.trim().to_lowercase()));
+                    let phone_on_page = PHONE_CANDIDATE_REGEX.find_iter(&page_body).any(|m| {
+                        let d: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+                        target.matches_phone_digits(&d)
+                    });
+                    if name_on_page || email_on_page || phone_on_page {
+                        page_verified = true;
+                    }
+                    let anchor_term = if !target.full_name.trim().is_empty() {
+                        target.full_name.as_str()
+                    } else if let Some(em) = target.emails.first() {
+                        em.as_str()
+                    } else if let Some(ph) = target.phones.first() {
+                        ph.as_str()
+                    } else {
+                        ""
+                    };
+                    let window = extract_context_window(&page_body, anchor_term, 500);
+                    inspect_text.push(' ');
+                    inspect_text.push_str(&window);
                 }
-                let window = extract_context_window(&page_body, &target.full_name, 500);
-                inspect_text.push(' ');
-                inspect_text.push_str(&window);
             }
         }
     }
 
     let inspect_lower = inspect_text.to_lowercase();
     let mut pii_leaks_set: HashSet<PiiLeakType> = HashSet::new();
+    let mut matched_context = Vec::new();
+    let mut target_pii_matched = false;
 
     if is_broker {
         pii_leaks_set.insert(PiiLeakType::SensitiveKeyword(
@@ -453,26 +511,115 @@ async fn evaluate_single_hit(
         }
     }
 
+    // --- Email Leak Detection (respecting `target.email_scope`) ---
+    let mut seen_emails: HashSet<String> = HashSet::new();
     for mat in EMAIL_REGEX.find_iter(&inspect_text) {
         let email = mat.as_str().to_lowercase();
-        if !email.ends_with(".png")
-            && !email.ends_with(".jpg")
-            && !email.ends_with(".svg")
-            && !email.ends_with("users.noreply.github.com")
-            && !email.starts_with("noreply@")
-            && !email.starts_with("npm-oidc-no-reply@")
+        if email.ends_with(".png")
+            || email.ends_with(".jpg")
+            || email.ends_with(".svg")
+            || email.ends_with("users.noreply.github.com")
+            || email.starts_with("noreply@")
+            || email.starts_with("npm-oidc-no-reply@")
         {
-            pii_leaks_set.insert(PiiLeakType::Email(email));
+            continue;
+        }
+
+        if target.matches_target_email(&email) {
+            target_pii_matched = true;
+            if seen_emails.insert(email.clone()) {
+                pii_leaks_set.insert(PiiLeakType::Email(email.clone()));
+            }
+            let badge = format!("Target Email: {}", email);
+            if !matched_context.contains(&badge) {
+                matched_context.push(badge);
+            }
+        } else if target.email_scope == LeakScope::AllAssociated {
+            if seen_emails.insert(email.clone()) {
+                pii_leaks_set.insert(PiiLeakType::Email(email));
+            }
         }
     }
 
-    // Scan title + snippet + page text (excluding raw URL path digits) for phone numbers (10-digit, 11-digit, and +CC)
+    for t_email in &target.emails {
+        let te = t_email.trim().to_lowercase();
+        if !te.is_empty() && inspect_lower.contains(&te) {
+            target_pii_matched = true;
+            if seen_emails.insert(te.clone()) {
+                pii_leaks_set.insert(PiiLeakType::Email(te.clone()));
+            }
+            let badge = format!("Target Email: {}", te);
+            if !matched_context.contains(&badge) {
+                matched_context.push(badge);
+            }
+        }
+    }
+
+    if hit.exact_email_dork_verified && !target.emails.is_empty() {
+        let primary_email = target.emails[0].trim().to_lowercase();
+        if !primary_email.is_empty() {
+            target_pii_matched = true;
+            if seen_emails.insert(primary_email.clone()) {
+                pii_leaks_set.insert(PiiLeakType::Email(primary_email.clone()));
+            }
+            let badge = format!("Target Email: {}", primary_email);
+            if !matched_context.contains(&badge) {
+                matched_context.push(badge);
+            }
+        }
+    }
+
+    // --- Phone Leak Detection (respecting `target.phone_scope` & Country Code) ---
     let text_without_url = inspect_text.replace(&hit.canonical_url, " ");
-    for mat in PHONE_REGEX.find_iter(&text_without_url) {
-        let candidate = mat.as_str().trim();
-        let digit_count = candidate.chars().filter(|c| c.is_ascii_digit()).count();
-        if (10..=13).contains(&digit_count) {
-            pii_leaks_set.insert(PiiLeakType::Phone(candidate.to_string()));
+    let mut seen_phone_digits: HashSet<String> = HashSet::new();
+
+    for mat in PHONE_CANDIDATE_REGEX.find_iter(&text_without_url) {
+        let cand_str = mat.as_str().trim();
+        let cand_digits: String = cand_str.chars().filter(|c| c.is_ascii_digit()).collect();
+        if target.matches_phone_digits(&cand_digits) {
+            target_pii_matched = true;
+            if seen_phone_digits.insert(cand_digits) {
+                pii_leaks_set.insert(PiiLeakType::Phone(cand_str.to_string()));
+            }
+            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
+                matched_context.push(format!("Target Phone: {}", cand_str));
+            }
+        }
+    }
+
+    for url_num in hit.canonical_url.split(|c: char| !c.is_ascii_digit()) {
+        if target.matches_phone_digits(url_num) {
+            target_pii_matched = true;
+            if seen_phone_digits.insert(url_num.to_string()) {
+                pii_leaks_set.insert(PiiLeakType::Phone(url_num.to_string()));
+            }
+            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
+                matched_context.push(format!("Target Phone: {}", url_num));
+            }
+        }
+    }
+
+    if hit.exact_phone_dork_verified && !target.phones.is_empty() {
+        let primary_phone = target.phones[0].trim().to_string();
+        let p_digits: String = primary_phone.chars().filter(|c| c.is_ascii_digit()).collect();
+        if !primary_phone.is_empty() {
+            target_pii_matched = true;
+            if seen_phone_digits.insert(p_digits) {
+                pii_leaks_set.insert(PiiLeakType::Phone(primary_phone.clone()));
+            }
+            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
+                matched_context.push(format!("Target Phone: {}", primary_phone));
+            }
+        }
+    }
+
+    if target.phone_scope == LeakScope::AllAssociated {
+        for mat in PHONE_REGEX.find_iter(&text_without_url) {
+            let candidate = mat.as_str().trim();
+            let cand_digits: String = candidate.chars().filter(|c| c.is_ascii_digit()).collect();
+            if (10..=13).contains(&cand_digits.len()) && seen_phone_digits.insert(cand_digits) {
+                pii_leaks_set.insert(PiiLeakType::Phone(candidate.to_string()));
+            }
         }
     }
 
@@ -482,35 +629,11 @@ async fn evaluate_single_hit(
         }
     }
 
-    let mut matched_context = Vec::new();
     let mut context_kw_hits = 0usize;
     for ctx in &target.context_keywords {
         if !ctx.trim().is_empty() && inspect_lower.contains(&ctx.to_lowercase()) {
             matched_context.push(ctx.clone());
             context_kw_hits += 1;
-        }
-    }
-
-    // Check if user's target email or phone number specifically matched
-    let mut target_pii_matched = false;
-    for t_email in &target.emails {
-        let te = t_email.trim().to_lowercase();
-        if !te.is_empty() && inspect_lower.contains(&te) {
-            target_pii_matched = true;
-            pii_leaks_set.insert(PiiLeakType::Email(te.clone()));
-            matched_context.push(format!("Target Email: {}", te));
-        }
-    }
-
-    let text_digits: String = text_without_url
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .collect();
-    for norm_phone in target.normalized_phone_digits() {
-        if !norm_phone.is_empty() && text_digits.contains(&norm_phone) {
-            target_pii_matched = true;
-            pii_leaks_set.insert(PiiLeakType::Phone(norm_phone.clone()));
-            matched_context.push(format!("Target Phone: {}", norm_phone));
         }
     }
 
@@ -754,7 +877,10 @@ mod tests {
             usernames: vec![],
             context_keywords: vec![],
             emails: vec!["jane.personal@gmail.com".to_string()],
-            phones: vec!["+91 9876543210".to_string()],
+            phones: vec!["9876543210".to_string()],
+            phone_country_code: "+91".to_string(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
             auto_handles: true,
             strict_context: false,
         };
@@ -810,5 +936,51 @@ mod tests {
         assert!(matched.contains(&"+91-98765-43210".to_string()));
         assert!(matched.contains(&"+919876543210".to_string()));
         assert!(matched.contains(&"919876543210".to_string()));
+    }
+
+    #[tokio::test]
+    async fn test_leak_scope_target_only_vs_all_associated() {
+        let raw_hit = RawSearchResult {
+            title: "Jane Doe - Department Roster".to_string(),
+            url: "https://example.edu/roster".to_string(),
+            snippet: "Jane Doe | Email: janedoe@gmail.com | Alt: colleague@gmail.com | Mobile: +44 9876543210 | Office: +44 7700900123".to_string(),
+            dork_used: "\"Jane Doe\"".to_string(),
+            category: DorkCategory::GeneralMentions,
+            engine: "Test".to_string(),
+        };
+
+        let target_strict = ScanTarget {
+            full_name: "Jane Doe".to_string(),
+            aliases: vec![],
+            usernames: vec![],
+            context_keywords: vec![],
+            emails: vec!["jane.doe@gmail.com".to_string()],
+            phones: vec!["9876543210".to_string()],
+            phone_country_code: "+44".to_string(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
+            auto_handles: false,
+            strict_context: false,
+        };
+
+        let strict_findings = analyze_results(vec![raw_hit.clone()], &target_strict, false).await;
+        assert_eq!(strict_findings.len(), 1);
+        let leaks = &strict_findings[0].pii_leaks;
+        assert!(leaks.contains(&PiiLeakType::Email("janedoe@gmail.com".to_string())));
+        assert!(!leaks.contains(&PiiLeakType::Email("colleague@gmail.com".to_string())));
+        assert!(leaks.contains(&PiiLeakType::Phone("+44 9876543210".to_string())));
+        assert!(!leaks.contains(&PiiLeakType::Phone("+44 7700900123".to_string())));
+
+        let mut target_all = target_strict.clone();
+        target_all.email_scope = LeakScope::AllAssociated;
+        target_all.phone_scope = LeakScope::AllAssociated;
+
+        let all_findings = analyze_results(vec![raw_hit], &target_all, false).await;
+        assert_eq!(all_findings.len(), 1);
+        let all_leaks = &all_findings[0].pii_leaks;
+        assert!(all_leaks.contains(&PiiLeakType::Email("janedoe@gmail.com".to_string())));
+        assert!(all_leaks.contains(&PiiLeakType::Email("colleague@gmail.com".to_string())));
+        assert!(all_leaks.contains(&PiiLeakType::Phone("+44 9876543210".to_string())));
+        assert!(all_leaks.contains(&PiiLeakType::Phone("+44 7700900123".to_string())));
     }
 }

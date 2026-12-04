@@ -1,6 +1,6 @@
 [package]
 name = "stalker-search"
-version = "0.1.0"
+version = "1.1.0"
 edition = "2021"
 description = "Open-source, local-first digital footprint & personal OSINT privacy scanner"
 license = "MIT"

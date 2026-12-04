@@ -4,16 +4,22 @@ use anyhow::{Context, Result};
 use console::style;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, Notify};
 
 pub const DEFAULT_COMPANION_PORT: u16 = 60067;
+
+static SCAN_CANCELLED: AtomicBool = AtomicBool::new(false);
+static CANCEL_NOTIFY: Lazy<Notify> = Lazy::new(Notify::new);
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct CompanionLiveState {
     pub active: bool,
+    pub stopped: bool,
     pub browser_mode: String,
     pub expected_tabs: usize,
     pub tabs_pinged: usize,
@@ -28,6 +34,33 @@ pub struct CompanionLiveState {
 static LIVE_STATE: Lazy<Mutex<CompanionLiveState>> =
     Lazy::new(|| Mutex::new(CompanionLiveState::default()));
 
+pub fn is_scan_cancelled() -> bool {
+    SCAN_CANCELLED.load(Ordering::SeqCst)
+}
+
+pub async fn wait_until_cancelled() {
+    loop {
+        let notified = CANCEL_NOTIFY.notified();
+        if is_scan_cancelled() {
+            return;
+        }
+        notified.await;
+        if is_scan_cancelled() {
+            return;
+        }
+    }
+}
+
+pub fn request_scan_stop() {
+    SCAN_CANCELLED.store(true, Ordering::SeqCst);
+    if let Ok(mut st) = LIVE_STATE.lock() {
+        st.stopped = true;
+        st.human_verify_needed = false;
+        st.status_message = "Stopping search and analyzing collected results...".to_string();
+    }
+    CANCEL_NOTIFY.notify_waiters();
+}
+
 pub fn update_companion_heartbeat(incognito_allowed: bool) {
     if let Ok(mut st) = LIVE_STATE.lock() {
         st.companion_connected = true;
@@ -36,11 +69,15 @@ pub fn update_companion_heartbeat(incognito_allowed: bool) {
 }
 
 pub fn set_scan_live_state(active: bool, browser_mode: &str, expected_tabs: usize, message: &str) {
+    if active {
+        SCAN_CANCELLED.store(false, Ordering::SeqCst);
+    }
     if let Ok(mut st) = LIVE_STATE.lock() {
         let prev_connected = st.companion_connected;
         let prev_incognito = st.incognito_allowed;
         *st = CompanionLiveState {
             active,
+            stopped: false,
             browser_mode: browser_mode.to_string(),
             expected_tabs,
             tabs_pinged: 0,
@@ -103,13 +140,24 @@ struct CompanionHit {
     snippet: String,
 }
 
+enum BridgeEvent {
+    Ping,
+    Status(CompanionStatusPayload),
+    Feed {
+        results: Vec<RawSearchResult>,
+        count: usize,
+        done: bool,
+        diag: Option<String>,
+    },
+}
+
 /// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body) from a TCP stream.
 pub async fn read_full_http_request(socket: &mut TcpStream) -> Option<String> {
     let mut buf = Vec::with_capacity(16 * 1024);
     let mut chunk = [0u8; 8192];
 
     loop {
-        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(5), socket.read(&mut chunk)).await
+        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut chunk)).await
         else {
             break;
         };
@@ -147,6 +195,120 @@ pub async fn read_full_http_request(socket: &mut TcpStream) -> Option<String> {
     }
 }
 
+async fn write_plain_response(socket: &mut TcpStream, body: &str) {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/plain\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
+         Connection: close\r\n\
+         Content-Length: {}\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+async fn handle_bridge_connection(
+    mut socket: TcpStream,
+    tx: mpsc::UnboundedSender<BridgeEvent>,
+) {
+    let Some(raw_req) = read_full_http_request(&mut socket).await else {
+        return;
+    };
+    let first_line = raw_req.lines().next().unwrap_or("");
+
+    // Handle CORS Preflight (`OPTIONS`)
+    if first_line.starts_with("OPTIONS ") {
+        let resp = "HTTP/1.1 200 OK\r\n\
+                    Access-Control-Allow-Origin: *\r\n\
+                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+                    Access-Control-Allow-Headers: Content-Type\r\n\
+                    Access-Control-Allow-Private-Network: true\r\n\
+                    Connection: close\r\n\
+                    Content-Length: 0\r\n\r\n";
+        let _ = socket.write_all(resp.as_bytes()).await;
+        let _ = socket.shutdown().await;
+        return;
+    }
+
+    // Handle Health Ping (`GET /stalker_ping`)
+    if first_line.starts_with("GET /stalker_ping") {
+        if is_scan_cancelled() {
+            write_plain_response(&mut socket, "stalker_stopped").await;
+            return;
+        }
+        let _ = tx.send(BridgeEvent::Ping);
+        write_plain_response(&mut socket, "stalker_pong").await;
+        return;
+    }
+
+    // Handle Live Crawling / Human Verification Heartbeat (`POST /stalker_status`)
+    if first_line.starts_with("POST /stalker_status") {
+        if is_scan_cancelled() {
+            write_plain_response(&mut socket, "stalker_stopped").await;
+            return;
+        }
+        if let Some(body_idx) = raw_req.find("\r\n\r\n") {
+            let json_body = &raw_req[body_idx + 4..];
+            if let Ok(payload) = serde_json::from_str::<CompanionStatusPayload>(json_body) {
+                let _ = tx.send(BridgeEvent::Status(payload));
+            }
+        }
+        write_plain_response(&mut socket, "stalker_status_ok").await;
+        return;
+    }
+
+    // Handle Results Feed (`POST /stalker_feed`)
+    if first_line.starts_with("POST /stalker_feed") {
+        if let Some(body_idx) = raw_req.find("\r\n\r\n") {
+            let json_body = &raw_req[body_idx + 4..];
+            if let Ok(payload) = serde_json::from_str::<CompanionFeedPayload>(json_body) {
+                let q_label = payload
+                    .query
+                    .unwrap_or_else(|| "Browser Companion Sync".to_string());
+                let count = payload.results.len();
+                let mut parsed_results = Vec::with_capacity(count);
+                for hit in payload.results {
+                    if !hit.url.starts_with("http://") && !hit.url.starts_with("https://") {
+                        continue;
+                    }
+                    if hit.url.contains("google.com/") && !hit.url.contains("/goto?") {
+                        continue;
+                    }
+                    let url_and_cite = format!("{} {}", hit.url, hit.snippet);
+                    let cat = infer_category(
+                        &url_and_cite,
+                        &hit.title,
+                        DorkCategory::GeneralMentions,
+                    );
+                    parsed_results.push(RawSearchResult {
+                        title: hit.title,
+                        url: hit.url,
+                        snippet: hit.snippet.replace('\n', " "),
+                        category: cat,
+                        dork_used: format!("Companion Browser Sync ({})", q_label),
+                        engine: "Browser Companion Bridge".to_string(),
+                    });
+                }
+                let _ = tx.send(BridgeEvent::Feed {
+                    results: parsed_results,
+                    count,
+                    done: payload.done,
+                    diag: payload.diag,
+                });
+            }
+        }
+        write_plain_response(&mut socket, "stalker_received_ok").await;
+        return;
+    }
+
+    let resp = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let _ = socket.write_all(resp.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
 /// Binds the localhost HTTP bridge synchronously so tabs never race against listener startup.
 pub async fn bind_companion_listener(port: u16) -> Result<TcpListener> {
     let addr = format!("127.0.0.1:{}", port);
@@ -167,7 +329,8 @@ pub async fn listen_for_companion_results(
     accept_companion_results(listener, port, expected_batches, timeout_secs).await
 }
 
-/// Runs the accept loop on an already-bound `TcpListener`.
+/// Runs a fully concurrent accept loop on an already-bound `TcpListener` so 10+ simultaneous
+/// browser tabs never block each other or fail on stale HTTP/1.1 keep-alive connections.
 pub async fn accept_companion_results(
     listener: TcpListener,
     port: u16,
@@ -181,202 +344,206 @@ pub async fn accept_companion_results(
         timeout_secs
     );
 
+    let (tx, mut rx) = mpsc::unbounded_channel::<BridgeEvent>();
     let mut collected = Vec::new();
     let mut batches_received = 0usize;
     let mut hard_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
-    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     loop {
+        if is_scan_cancelled() {
+            break;
+        }
         let active_deadline = hard_deadline.min(idle_deadline);
         let remaining = active_deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             break;
         }
 
-        let accept_res = tokio::time::timeout(remaining, listener.accept()).await;
-        let Ok(Ok((mut socket, _))) = accept_res else {
-            break;
-        };
-
-        let Some(raw_req) = read_full_http_request(&mut socket).await else {
-            continue;
-        };
-        let first_line = raw_req.lines().next().unwrap_or("");
-
-        // Handle CORS Preflight (`OPTIONS`)
-        if first_line.starts_with("OPTIONS ") {
-            let resp = "HTTP/1.1 200 OK\r\n\
-                        Access-Control-Allow-Origin: *\r\n\
-                        Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                        Access-Control-Allow-Headers: Content-Type\r\n\
-                        Access-Control-Allow-Private-Network: true\r\n\
-                        Content-Length: 0\r\n\r\n";
-            let _ = socket.write_all(resp.as_bytes()).await;
-            continue;
-        }
-
-        // Handle Health Ping (`GET /stalker_ping`)
-        if first_line.starts_with("GET /stalker_ping") {
-            if let Ok(mut st) = LIVE_STATE.lock() {
-                st.tabs_pinged += 1;
-            }
-            idle_deadline = idle_deadline.max(tokio::time::Instant::now() + Duration::from_secs(20));
-            let body = "stalker_pong";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/plain\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Allow-Private-Network: true\r\n\
-                 Content-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            continue;
-        }
-
-        // Handle Live Crawling / Human Verification Heartbeat (`POST /stalker_status`)
-        if first_line.starts_with("POST /stalker_status") {
-            if let Some(body_idx) = raw_req.find("\r\n\r\n") {
-                let json_body = &raw_req[body_idx + 4..];
-                if let Ok(payload) = serde_json::from_str::<CompanionStatusPayload>(json_body) {
-                    if payload.status == "human_verify_needed" {
-                        // Extend wait window up to 90s so the user has time to verify human in the browser tab
-                        hard_deadline = hard_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(90),
-                        );
-                        idle_deadline = idle_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(60),
-                        );
-                        if let Ok(mut st) = LIVE_STATE.lock() {
-                            st.human_verify_needed = true;
-                            st.status_message = if payload.message.is_empty() {
-                                "Google requires Human Verification in your opened browser tab."
-                                    .to_string()
-                            } else {
-                                payload.message
-                            };
-                        }
-                    } else {
-                        idle_deadline = idle_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(18),
-                        );
-                        if let Ok(mut st) = LIVE_STATE.lock() {
-                            st.human_verify_needed = false;
-                            st.status_message = if !payload.message.is_empty() {
-                                payload.message
-                            } else {
-                                format!(
-                                    "Scanning Google Page {} ({} results so far)...",
-                                    payload.page.max(1),
-                                    payload.hits
-                                )
-                            };
-                        }
-                    }
-                }
-            }
-
-            let ok_body = "stalker_status_ok";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/plain\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Allow-Private-Network: true\r\n\
-                 Content-Length: {}\r\n\r\n{}",
-                ok_body.len(),
-                ok_body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-            continue;
-        }
-
-        // Handle Results Feed (`POST /stalker_feed`)
-        if first_line.starts_with("POST /stalker_feed") {
-            if let Some(body_idx) = raw_req.find("\r\n\r\n") {
-                let json_body = &raw_req[body_idx + 4..];
-                if let Ok(payload) = serde_json::from_str::<CompanionFeedPayload>(json_body) {
-                    let q_label = payload
-                        .query
-                        .unwrap_or_else(|| "Browser Companion Sync".to_string());
-                    let count = payload.results.len();
-                    for hit in payload.results {
-                        if !hit.url.starts_with("http://") && !hit.url.starts_with("https://") {
-                            continue;
-                        }
-                        if hit.url.contains("google.com/") && !hit.url.contains("/goto?") {
-                            continue;
-                        }
-                        let url_and_cite = format!("{} {}", hit.url, hit.snippet);
-                        let cat = infer_category(
-                            &url_and_cite,
-                            &hit.title,
-                            DorkCategory::GeneralMentions,
-                        );
-                        collected.push(RawSearchResult {
-                            title: hit.title,
-                            url: hit.url,
-                            snippet: hit.snippet.replace('\n', " "),
-                            category: cat,
-                            dork_used: format!("Companion Browser Sync ({})", q_label),
-                            engine: "Browser Companion Bridge".to_string(),
-                        });
-                    }
-                    if payload.done {
-                        batches_received += 1;
-                        idle_deadline = idle_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(14),
-                        );
-                    } else {
-                        // Tab is navigating to the next Google page in real browser context
-                        idle_deadline = idle_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(20),
-                        );
-                        hard_deadline = hard_deadline.max(
-                            tokio::time::Instant::now() + Duration::from_secs(35),
-                        );
-                    }
-                    if let Ok(mut st) = LIVE_STATE.lock() {
-                        st.tabs_completed = batches_received;
-                        st.results_count += count;
-                        st.status_message = format!(
-                            "Synced {}/{} Google tabs ({} results collected) — keep tabs open until finished.",
-                            batches_received, expected_batches, st.results_count
-                        );
-                    }
-                    let diag_suffix = match (&payload.diag, count) {
-                        (Some(d), 0) if !d.is_empty() => format!(" [{}]", d),
-                        _ => String::new(),
-                    };
-                    println!(
-                        "{} Companion Bridge received {} Google results from browser tab ({}/{}{})!{}",
-                        style("[+]").green().bold(),
-                        style(count).bold(),
-                        batches_received,
-                        expected_batches,
-                        if payload.done { "" } else { ", loading next page" },
-                        diag_suffix
-                    );
-                }
-            }
-
-            let ok_body = "stalker_received_ok";
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\n\
-                 Content-Type: text/plain\r\n\
-                 Access-Control-Allow-Origin: *\r\n\
-                 Access-Control-Allow-Private-Network: true\r\n\
-                 Content-Length: {}\r\n\r\n{}",
-                ok_body.len(),
-                ok_body
-            );
-            let _ = socket.write_all(resp.as_bytes()).await;
-
-            if batches_received >= expected_batches {
+        tokio::select! {
+            _ = wait_until_cancelled() => {
                 break;
+            }
+            _ = tokio::time::sleep(remaining) => {
+                break;
+            }
+            accept_res = listener.accept() => {
+                if let Ok((socket, _)) = accept_res {
+                    let tx_clone = tx.clone();
+                    tokio::spawn(async move {
+                        handle_bridge_connection(socket, tx_clone).await;
+                    });
+                }
+            }
+            maybe_evt = rx.recv() => {
+                let Some(evt) = maybe_evt else {
+                    break;
+                };
+                match evt {
+                    BridgeEvent::Ping => {
+                        if let Ok(mut st) = LIVE_STATE.lock() {
+                            st.tabs_pinged += 1;
+                        }
+                        idle_deadline = idle_deadline.max(
+                            tokio::time::Instant::now() + Duration::from_secs(25),
+                        );
+                    }
+                    BridgeEvent::Status(payload) => {
+                        if payload.status == "human_verify_needed" {
+                            hard_deadline = hard_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(90),
+                            );
+                            idle_deadline = idle_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(60),
+                            );
+                            if let Ok(mut st) = LIVE_STATE.lock() {
+                                st.human_verify_needed = true;
+                                st.status_message = if payload.message.is_empty() {
+                                    "Google requires Human Verification in your opened browser tab."
+                                        .to_string()
+                                } else {
+                                    payload.message
+                                };
+                            }
+                        } else {
+                            idle_deadline = idle_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(22),
+                            );
+                            if let Ok(mut st) = LIVE_STATE.lock() {
+                                st.human_verify_needed = false;
+                                st.status_message = if !payload.message.is_empty() {
+                                    payload.message
+                                } else {
+                                    format!(
+                                        "Scanning Google Page {} ({} results so far)...",
+                                        payload.page.max(1),
+                                        payload.hits
+                                    )
+                                };
+                            }
+                        }
+                    }
+                    BridgeEvent::Feed { mut results, count, done, diag } => {
+                        collected.append(&mut results);
+                        if done {
+                            batches_received += 1;
+                            idle_deadline = idle_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(18),
+                            );
+                        } else {
+                            idle_deadline = idle_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(25),
+                            );
+                            hard_deadline = hard_deadline.max(
+                                tokio::time::Instant::now() + Duration::from_secs(40),
+                            );
+                        }
+                        if let Ok(mut st) = LIVE_STATE.lock() {
+                            st.tabs_completed = batches_received;
+                            st.results_count += count;
+                            st.status_message = format!(
+                                "Synced {}/{} Google tabs ({} results collected) — keep tabs open until finished.",
+                                batches_received, expected_batches, st.results_count
+                            );
+                        }
+                        let diag_suffix = match (&diag, count) {
+                            (Some(d), 0) if !d.is_empty() => format!(" [{}]", d),
+                            _ => String::new(),
+                        };
+                        println!(
+                            "{} Companion Bridge received {} Google results from browser tab ({}/{}{})!{}",
+                            style("[+]").green().bold(),
+                            style(count).bold(),
+                            batches_received,
+                            expected_batches,
+                            if done { "" } else { ", loading next page" },
+                            diag_suffix
+                        );
+
+                        if batches_received >= expected_batches {
+                            break;
+                        }
+                    }
+                }
             }
         }
     }
 
+    // Drain any already-queued feeds that arrived right before loop exit
+    while let Ok(evt) = rx.try_recv() {
+        if let BridgeEvent::Feed { mut results, .. } = evt {
+            collected.append(&mut results);
+        }
+    }
+
     Ok(collected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_concurrent_11_tabs_sync_without_drops() {
+        SCAN_CANCELLED.store(false, Ordering::SeqCst);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let tab_count = 11usize;
+
+        let server = tokio::spawn(async move {
+            accept_companion_results(listener, port, tab_count, 15)
+                .await
+                .unwrap()
+        });
+
+        let mut tab_tasks = Vec::new();
+        for idx in 0..tab_count {
+            tab_tasks.push(tokio::spawn(async move {
+                // 1. Ping
+                let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                s1.write_all(b"GET /stalker_ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut r1 = String::new();
+                s1.read_to_string(&mut r1).await.unwrap();
+                assert!(r1.contains("Connection: close"));
+                assert!(r1.contains("stalker_pong"));
+
+                // 2. Status
+                let status_body = r#"{"status":"crawling","message":"Page 1","page":1,"hits":1}"#;
+                let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let req2 = format!(
+                    "POST /stalker_status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                    status_body.len(),
+                    status_body
+                );
+                s2.write_all(req2.as_bytes()).await.unwrap();
+                let mut r2 = String::new();
+                s2.read_to_string(&mut r2).await.unwrap();
+                assert!(r2.contains("stalker_status_ok"));
+
+                // 3. Feed
+                let feed_body = format!(
+                    r#"{{"query":"q{}","results":[{{"title":"Result {}","url":"https://example.com/{}","snippet":"Snippet {}"}}],"done":true}}"#,
+                    idx, idx, idx, idx
+                );
+                let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                let req3 = format!(
+                    "POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                    feed_body.len(),
+                    feed_body
+                );
+                s3.write_all(req3.as_bytes()).await.unwrap();
+                let mut r3 = String::new();
+                s3.read_to_string(&mut r3).await.unwrap();
+                assert!(r3.contains("stalker_received_ok"));
+            }));
+        }
+
+        for t in tab_tasks {
+            t.await.unwrap();
+        }
+        let collected = server.await.unwrap();
+        assert_eq!(collected.len(), tab_count);
+    }
 }

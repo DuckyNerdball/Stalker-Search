@@ -11,13 +11,13 @@ mod ui;
 use crate::analyzer::analyze_results;
 use crate::cache::QueryCache;
 use crate::config::AppConfig;
-use crate::dorks::{generate_dorks, ScanTarget};
+use crate::dorks::{generate_dorks, ScanTarget, MAX_BROWSER_DORK_TABS};
 use crate::engines::build_engine;
 use crate::engines::free::{
     import_browser_saved_html, run_direct_osint_sweep, run_second_stage_email_pivot,
 };
 use crate::listener::{listen_for_companion_results, DEFAULT_COMPANION_PORT};
-use crate::models::{EngineKind, RawSearchResult};
+use crate::models::{EngineKind, LeakScope, RawSearchResult};
 use crate::report::{export_report, print_terminal_report};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
 use anyhow::Result;
@@ -91,6 +91,18 @@ enum Commands {
         #[arg(short, long)]
         phone: Vec<String>,
 
+        /// Country code for phone number variants (searches both with and without this code, e.g. "+91", "+1", "+44")
+        #[arg(long, default_value = "+91")]
+        country_code: String,
+
+        /// Email leak scope (`target-only` or `all-associated`)
+        #[arg(long, value_enum)]
+        email_scope: Option<LeakScope>,
+
+        /// Phone leak scope (`target-only` or `all-associated`)
+        #[arg(long, value_enum)]
+        phone_scope: Option<LeakScope>,
+
         /// Disable automatic username handle generation from the full name
         #[arg(long, default_value_t = false)]
         no_auto_handles: bool,
@@ -125,6 +137,18 @@ enum Commands {
         /// Phone numbers to search for (can be used alone or with --name)
         #[arg(short, long)]
         phone: Vec<String>,
+
+        /// Country code for phone number variants (searches both with and without this code, e.g. "+91", "+1", "+44")
+        #[arg(long, default_value = "+91")]
+        country_code: String,
+
+        /// Email leak scope (`target-only` or `all-associated`)
+        #[arg(long, value_enum)]
+        email_scope: Option<LeakScope>,
+
+        /// Phone leak scope (`target-only` or `all-associated`)
+        #[arg(long, value_enum)]
+        phone_scope: Option<LeakScope>,
 
         /// Search engine backend to use (`free` by default, or `searxng`)
         #[arg(long, value_enum)]
@@ -233,6 +257,9 @@ async fn main() -> Result<()> {
             context,
             email,
             phone,
+            country_code,
+            email_scope,
+            phone_scope,
             no_auto_handles,
         } => {
             let full_name = name.unwrap_or_default();
@@ -246,6 +273,11 @@ async fn main() -> Result<()> {
                     "Please provide at least one of `--name`, `--alias`, `--email`, `--phone`, or `--username`."
                 );
             }
+            let default_email_scope = if email.is_empty() {
+                LeakScope::AllAssociated
+            } else {
+                LeakScope::TargetOnly
+            };
             let target = ScanTarget {
                 full_name,
                 aliases: alias,
@@ -257,6 +289,9 @@ async fn main() -> Result<()> {
                     .collect(),
                 emails: email,
                 phones: phone,
+                phone_country_code: country_code,
+                email_scope: email_scope.unwrap_or(default_email_scope),
+                phone_scope: phone_scope.unwrap_or(LeakScope::TargetOnly),
                 auto_handles: !no_auto_handles,
                 strict_context: false,
             };
@@ -285,6 +320,9 @@ async fn main() -> Result<()> {
             strict_context,
             email,
             phone,
+            country_code,
+            email_scope,
+            phone_scope,
             engine,
             url,
             open_google,
@@ -315,6 +353,11 @@ async fn main() -> Result<()> {
             let selected_kind = engine.unwrap_or(cfg.default_engine);
             let search_engine = build_engine(selected_kind, &cfg, url)?;
 
+            let default_email_scope = if email.is_empty() {
+                LeakScope::AllAssociated
+            } else {
+                LeakScope::TargetOnly
+            };
             let target = ScanTarget {
                 full_name,
                 aliases: alias,
@@ -326,6 +369,9 @@ async fn main() -> Result<()> {
                     .collect(),
                 emails: email,
                 phones: phone,
+                phone_country_code: country_code,
+                email_scope: email_scope.unwrap_or(default_email_scope),
+                phone_scope: phone_scope.unwrap_or(LeakScope::TargetOnly),
                 auto_handles: !no_auto_handles,
                 strict_context,
             };
@@ -337,7 +383,7 @@ async fn main() -> Result<()> {
             if open_google || incognito {
                 let google_urls: Vec<String> = dorks
                     .iter()
-                    .take(5)
+                    .take(MAX_BROWSER_DORK_TABS)
                     .map(|dork| {
                         let encoded: String =
                             url::form_urlencoded::byte_serialize(dork.query.as_bytes()).collect();
@@ -378,7 +424,7 @@ async fn main() -> Result<()> {
             // If `--listen` is passed, start the local Companion Bridge on 127.0.0.1:60067
             if listen {
                 let expected = if open_google || incognito {
-                    dorks.len().min(5)
+                    dorks.len().min(MAX_BROWSER_DORK_TABS)
                 } else {
                     1
                 };
@@ -597,7 +643,12 @@ fn known_browsers() -> Vec<BrowserSpec> {
                 format!(r"{}\Programs\LibreWolf\librewolf.exe", local_app_data),
                 "/usr/bin/librewolf".to_string(),
                 "/usr/local/bin/librewolf".to_string(),
+                "/opt/homebrew/bin/librewolf".to_string(),
                 "/var/lib/flatpak/exports/bin/io.gitlab.librewolf-community".to_string(),
+                format!(
+                    "{}/.local/share/flatpak/exports/bin/io.gitlab.librewolf-community",
+                    home
+                ),
                 "/Applications/LibreWolf.app/Contents/MacOS/librewolf".to_string(),
                 format!("{}/Applications/LibreWolf.app/Contents/MacOS/librewolf", home),
             ],
@@ -616,6 +667,7 @@ fn known_browsers() -> Vec<BrowserSpec> {
                 "/snap/bin/firefox".to_string(),
                 "/usr/bin/firefox-esr".to_string(),
                 "/var/lib/flatpak/exports/bin/org.mozilla.firefox".to_string(),
+                format!("{}/.local/share/flatpak/exports/bin/org.mozilla.firefox", home),
                 "/Applications/Firefox.app/Contents/MacOS/firefox".to_string(),
                 format!("{}/Applications/Firefox.app/Contents/MacOS/firefox", home),
             ],
@@ -629,8 +681,11 @@ fn known_browsers() -> Vec<BrowserSpec> {
                 format!(r"{}\Zen Browser\zen.exe", program_files),
                 format!(r"{}\Programs\Zen Browser\zen.exe", local_app_data),
                 "/usr/bin/zen".to_string(),
+                "/usr/bin/zen-browser".to_string(),
                 "/usr/local/bin/zen".to_string(),
+                "/opt/zen-browser-bin/zen".to_string(),
                 "/var/lib/flatpak/exports/bin/app.zen_browser.zen".to_string(),
+                format!("{}/.local/share/flatpak/exports/bin/app.zen_browser.zen", home),
                 "/Applications/Zen Browser.app/Contents/MacOS/zen".to_string(),
                 "/Applications/Zen.app/Contents/MacOS/zen".to_string(),
                 format!("{}/Applications/Zen Browser.app/Contents/MacOS/zen", home),
@@ -659,6 +714,8 @@ fn known_browsers() -> Vec<BrowserSpec> {
             candidate_paths: vec![
                 format!(r"{}\Waterfox\waterfox.exe", program_files),
                 "/usr/bin/waterfox".to_string(),
+                "/usr/bin/waterfox-g".to_string(),
+                "/usr/local/bin/waterfox".to_string(),
                 "/var/lib/flatpak/exports/bin/net.waterfox.waterfox".to_string(),
                 "/Applications/Waterfox.app/Contents/MacOS/waterfox".to_string(),
                 format!("{}/Applications/Waterfox.app/Contents/MacOS/waterfox", home),
@@ -674,6 +731,9 @@ fn known_browsers() -> Vec<BrowserSpec> {
                     r"{}\Mullvad Browser\Browser\mullvadbrowser.exe",
                     local_app_data
                 ),
+                "/usr/bin/mullvad-browser".to_string(),
+                "/usr/local/bin/mullvad-browser".to_string(),
+                "/var/lib/flatpak/exports/bin/net.mullvad.MullvadBrowser".to_string(),
                 "/Applications/Mullvad Browser.app/Contents/MacOS/mullvadbrowser".to_string(),
                 format!(
                     "{}/Applications/Mullvad Browser.app/Contents/MacOS/mullvadbrowser",
@@ -865,7 +925,7 @@ fn detect_active_or_installed_browser() -> Option<(&'static str, String, &'stati
 }
 
 #[cfg(target_os = "windows")]
-unsafe extern "system" {
+extern "system" {
     fn GetConsoleWindow() -> *mut std::ffi::c_void;
     fn ShowWindow(hwnd: *mut std::ffi::c_void, n_cmd_show: i32) -> i32;
     fn GetConsoleProcessList(lpdw_process_list: *mut u32, dw_process_count: u32) -> u32;

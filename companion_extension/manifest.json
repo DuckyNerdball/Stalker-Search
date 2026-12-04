@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Stalker Search Companion",
-  "version": "1.3.0",
+  "version": "1.4.3",
   "description": "Local companion syncing public search links to 127.0.0.1, clearing query history, and auto closing tabs. Zero cookies or telemetry.",
   "icons": {
     "48": "icon.svg",

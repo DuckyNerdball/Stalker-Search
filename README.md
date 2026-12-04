@@ -22,10 +22,10 @@ Works only with **Firefox based browsers** (**LibreWolf** is used and recommende
 
 ### Linux (Arch, Kali, Fedora, Ubuntu, Debian, Mint)
 
-1. Install prerequisites:
-   - **Arch Linux**: `sudo pacman -S --needed base-devel pkgconf openssl rust`
-   - **Kali / Ubuntu / Debian / Mint**: `sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev rustc cargo`
-   - **Fedora**: `sudo dnf install -y gcc pkg-config openssl-devel rust cargo`
+1. Install Rust and a C linker (uses pure Rust TLS with no OpenSSL development headers required):
+   - **Arch Linux**: `sudo pacman -S --needed base-devel rust`
+   - **Kali / Ubuntu / Debian / Mint**: `sudo apt update && sudo apt install -y build-essential rustc cargo`
+   - **Fedora**: `sudo dnf install -y gcc rust cargo`
 2. Clone and run:
    ```bash
    git clone https://github.com/Venky7514/Stalker-Search.git
@@ -73,8 +73,11 @@ You can install the signed addon from Mozilla or load it as a **Temporary Addon*
 ## Step 3: Run Your Scan
 
 1. Keep only your companion browser open and launch Stalker Search (`cargo run --release` on Linux, `stalker-search.exe` on Windows, or open **`http://127.0.0.1:7878`**). To run on a custom port instead of `7878`, pass `ui --port <PORT>` (for example `cargo run --release -- ui --port 40152` or `stalker-search.exe ui --port 40152`).
-2. Enter a **Name**, **Email**, or **Phone Number** (add comma separated **Context** like college, city, or company to narrow common names).
-3. Choose a Search Mode and click **Search Footprint**:
+2. Enter any combination of **Name**, **Email / Gmail**, or **Phone Number** (each identifier is searched independently with targeted Google dorks and public APIs):
+   - **Country Code Selector**: Choose a country code (`+91`, `+1`, `+44`, `+49`, `+61`, etc.) to automatically search both with and without the country code.
+   - **Email & Phone Leak Scopes**: Choose whether to only check if your entered Gmail or phone number is leaked, or also discover all other Gmail addresses or phone numbers associated with the Name.
+   - **Context**: Add comma separated context keywords (college, city, or company) to narrow common names.
+3. Choose a Search Mode and click **Search Footprint** (use **Stop Search** at any time to halt mid scan and review results collected so far):
    - **Open Google Search (Faster)**: Uses your active browser to avoid CAPTCHAs, scans up to 10 Google pages per query, deletes the searched URLs from browser history, and auto closes the tabs once synced.
    - **Incognito Search (Private)**: Opens searches in a Private window so queries are not tied to a Google account or local history (use a **VPN** with this mode to hide lookups from your DNS, ISP, and IP logs). If Google asks to **"Verify you are human"** in the Private tab, complete the check inside that tab and it will finish scanning and auto close the tabs.
    - **Background APIs Only**: Queries 18 public datasets (GitHub, Reddit, News RSS, arXiv, OpenAlex, ORCID, Google Calendar `.ics`, Gravatar, OpenPGP, etc.) without opening browser tabs.
