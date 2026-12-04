@@ -698,6 +698,17 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       font-size: 0.86rem !important;
     }
 
+    .cc-custom-input {
+      width: 78px !important;
+      flex-shrink: 0;
+      padding-inline: 0.5rem !important;
+      font-size: 0.86rem !important;
+    }
+
+    [hidden] {
+      display: none !important;
+    }
+
     .scope-select {
       margin-block-start: 0.25rem;
       min-height: 36px !important;
@@ -1300,6 +1311,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 <span id="phone-hint" class="hint">Searches both with (+91) &amp; without country code</span>
                 <div class="phone-row">
                   <select id="phone-cc" name="phone_country_code" class="cc-select" aria-label="Phone country code">
+                    <option value="none">No CC</option>
+                    <option value="custom">Custom (+...)</option>
                     <option value="+91" selected>+91 (IN)</option>
                     <option value="+1">+1 (US/CA)</option>
                     <option value="+44">+44 (UK)</option>
@@ -1327,6 +1340,19 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                     <option value="+27">+27 (ZA)</option>
                     <option value="+234">+234 (NG)</option>
                   </select>
+                  <input
+                    type="text"
+                    id="phone-cc-custom"
+                    class="cc-custom-input"
+                    placeholder="+353"
+                    maxlength="6"
+                    inputmode="tel"
+                    autocomplete="off"
+                    autocorrect="off"
+                    spellcheck="false"
+                    aria-label="Custom country code"
+                    hidden
+                  >
                   <input
                     type="tel"
                     id="phone"
@@ -1535,6 +1561,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       const emailScopeSelect = document.getElementById('email-scope');
       const phoneInput = document.getElementById('phone');
       const phoneCcSelect = document.getElementById('phone-cc');
+      const phoneCcCustomInput = document.getElementById('phone-cc-custom');
       const phoneHint = document.getElementById('phone-hint');
       const phoneScopeSelect = document.getElementById('phone-scope');
       const contextInput = document.getElementById('context');
@@ -1562,14 +1589,40 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       let lastIncognitoState = '';
       let emailScopeManuallySet = false;
 
+      function getEffectiveCountryCode() {
+        const sel = phoneCcSelect ? phoneCcSelect.value : '+91';
+        if (sel === 'none') return 'none';
+        if (sel === 'custom') {
+          const digits = (phoneCcCustomInput ? phoneCcCustomInput.value : '').replace(/[^\d]/g, '');
+          return digits ? `+${digits}` : 'none';
+        }
+        return sel;
+      }
+
       function updatePhoneHint() {
-        const cc = phoneCcSelect ? phoneCcSelect.value : '+91';
+        const sel = phoneCcSelect ? phoneCcSelect.value : '+91';
+        if (phoneCcCustomInput) {
+          phoneCcCustomInput.hidden = sel !== 'custom';
+        }
+        const cc = getEffectiveCountryCode();
         if (phoneHint) {
-          phoneHint.textContent = `Searches both with (${cc}) & without country code`;
+          if (cc === 'none') {
+            phoneHint.textContent = 'Searches exact number only (without country code)';
+          } else {
+            phoneHint.textContent = `Searches both with (${cc}) & without country code`;
+          }
         }
       }
       if (phoneCcSelect) {
-        phoneCcSelect.addEventListener('change', updatePhoneHint);
+        phoneCcSelect.addEventListener('change', () => {
+          updatePhoneHint();
+          if (phoneCcSelect.value === 'custom' && phoneCcCustomInput) {
+            phoneCcCustomInput.focus();
+          }
+        });
+      }
+      if (phoneCcCustomInput) {
+        phoneCcCustomInput.addEventListener('input', updatePhoneHint);
       }
       updatePhoneHint();
 
@@ -1894,7 +1947,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             aliases: '',
             email: emailInput.value.trim(),
             phone: phoneInput.value.trim(),
-            phone_country_code: phoneCcSelect ? phoneCcSelect.value : '+91',
+            phone_country_code: getEffectiveCountryCode(),
             email_scope: emailScopeSelect ? emailScopeSelect.value : 'all_associated',
             phone_scope: phoneScopeSelect ? phoneScopeSelect.value : 'target_only',
             context: contextInput.value.trim(),

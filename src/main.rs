@@ -91,7 +91,7 @@ enum Commands {
         #[arg(short, long)]
         phone: Vec<String>,
 
-        /// Country code for phone number variants (searches both with and without this code, e.g. "+91", "+1", "+44")
+        /// Country code for phone number variants (e.g. "+91", "+1", "+353", or "none" for no country code)
         #[arg(long, default_value = "+91")]
         country_code: String,
 
@@ -138,7 +138,7 @@ enum Commands {
         #[arg(short, long)]
         phone: Vec<String>,
 
-        /// Country code for phone number variants (searches both with and without this code, e.g. "+91", "+1", "+44")
+        /// Country code for phone number variants (e.g. "+91", "+1", "+353", or "none" for no country code)
         #[arg(long, default_value = "+91")]
         country_code: String,
 

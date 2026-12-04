@@ -143,23 +143,18 @@ impl ScanTarget {
         }
     }
 
-    /// Returns the clean digits of the selected country code (e.g. `"+91"` -> `"91"`, `"+1"` -> `"1"`).
+    /// Returns the clean digits of the selected country code (e.g. `"+91"` -> `"91"`, `"+353"` -> `"353"`),
+    /// or an empty string if `"none"` / empty ("No Country Code") was selected.
     pub fn country_code_digits(&self) -> String {
-        let digits: String = self
-            .phone_country_code
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect();
-        if digits.is_empty() {
-            "91".to_string()
-        } else {
-            digits
+        let trimmed = self.phone_country_code.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+            return String::new();
         }
+        trimmed.chars().filter(|c| c.is_ascii_digit()).collect()
     }
 
-    /// Extracts `(effective_cc_digits, national_digits)` for a single user-supplied phone string,
-    /// stripping any leading country code (`+CC` / `00CC` / `CC`) or trunk `0` so we can search
-    /// BOTH with and without the country code.
+    /// Extracts `(effective_cc_digits, national_digits, raw_digits)` for a single user-supplied phone string.
+    /// If `"none"` (no country code) was selected, keeps `effective_cc` empty and searches without country code.
     fn parse_phone_parts(&self, raw_phone: &str) -> Option<(String, String, String)> {
         let trimmed = raw_phone.trim();
         let raw_digits: String = trimmed.chars().filter(|c| c.is_ascii_digit()).collect();
@@ -168,6 +163,14 @@ impl ScanTarget {
         }
 
         let selected_cc = self.country_code_digits();
+        if selected_cc.is_empty() {
+            let mut nat = raw_digits.as_str();
+            if nat.starts_with('0') && nat.len() >= 11 {
+                nat = &nat[1..];
+            }
+            return Some((String::new(), nat.to_string(), raw_digits));
+        }
+
         let mut effective_cc = selected_cc.clone();
 
         // If user explicitly typed `+<cc> ...` with a different country code, respect that prefix too
@@ -176,7 +179,7 @@ impl ScanTarget {
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
                 .collect();
-            if (1..=3).contains(&explicit_prefix.len()) && raw_digits.len() > explicit_prefix.len() + 6 {
+            if (1..=4).contains(&explicit_prefix.len()) && raw_digits.len() > explicit_prefix.len() + 6 {
                 effective_cc = explicit_prefix;
             }
         }
@@ -203,8 +206,8 @@ impl ScanTarget {
         Some((effective_cc, nat.to_string(), raw_digits))
     }
 
-    /// Generates formatting variations BOTH without country code and with the selected country code
-    /// (e.g. `9876543210`, `09876543210`, `+91 9876543210`, `+919876543210`, `919876543210`, `98765 43210`, `987-654-3210`).
+    /// Generates formatting variations: if a country code is selected, generates BOTH without CC and with CC;
+    /// if `"none"` (No CC) is selected, generates only without-CC formats.
     pub fn phone_variants(&self) -> Vec<String> {
         let mut out = Vec::new();
         for p in &self.phones {
@@ -216,32 +219,47 @@ impl ScanTarget {
             if let Some((cc, nat, raw_digits)) = self.parse_phone_parts(trimmed) {
                 let mut candidates = Vec::new();
 
-                // 1. Without country code (raw national + trunk 0)
-                candidates.push(nat.clone());
-                if cc != "1" {
-                    candidates.push(format!("0{}", nat));
-                }
-
-                // 2. With country code (+CC spaced, +CC compact, CC compact)
-                candidates.push(format!("+{} {}", cc, nat));
-                candidates.push(format!("+{}{}", cc, nat));
-                candidates.push(format!("{}{}", cc, nat));
-
-                // 3. Common spaced / dashed formats (without & with CC)
-                if nat.len() == 10 {
-                    if cc == "1" {
-                        candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
-                        candidates.push(format!("+1 {}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
-                    } else {
+                if cc.is_empty() {
+                    // No country code mode: only search raw / local formats without prepending any +CC
+                    candidates.push(nat.clone());
+                    if raw_digits != nat {
+                        candidates.push(raw_digits.clone());
+                    } else if nat.len() == 10 {
+                        candidates.push(format!("0{}", nat));
+                    }
+                    if nat.len() == 10 {
                         candidates.push(format!("{} {}", &nat[..5], &nat[5..]));
                         candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
-                        candidates.push(format!("+{} {} {}", cc, &nat[..5], &nat[5..]));
+                    }
+                } else {
+                    // 1. Without country code (raw national + trunk 0)
+                    candidates.push(nat.clone());
+                    if cc != "1" {
+                        candidates.push(format!("0{}", nat));
+                    }
+
+                    // 2. With country code (+CC spaced, +CC compact, CC compact)
+                    candidates.push(format!("+{} {}", cc, nat));
+                    candidates.push(format!("+{}{}", cc, nat));
+                    candidates.push(format!("{}{}", cc, nat));
+
+                    // 3. Common spaced / dashed formats (without & with CC)
+                    if nat.len() == 10 {
+                        if cc == "1" {
+                            candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                            candidates.push(format!("+1 {}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                        } else {
+                            candidates.push(format!("{} {}", &nat[..5], &nat[5..]));
+                            candidates.push(format!("{}-{}-{}", &nat[..3], &nat[3..6], &nat[6..]));
+                            candidates.push(format!("+{} {} {}", cc, &nat[..5], &nat[5..]));
+                        }
+                    }
+
+                    if raw_digits.len() == 11 && !candidates.contains(&raw_digits) {
+                        candidates.insert(1, raw_digits);
                     }
                 }
 
-                if raw_digits.len() == 11 && !candidates.contains(&raw_digits) {
-                    candidates.insert(1, raw_digits);
-                }
                 if !candidates.contains(&trimmed.to_string()) {
                     candidates.push(trimmed.to_string());
                 }
@@ -258,19 +276,24 @@ impl ScanTarget {
         out
     }
 
-    /// Returns normalized digit sequences (without CC, with trunk `0`, and with `CC` / `00CC`)
-    /// for exact phone leak comparison in the analyzer.
+    /// Returns normalized digit sequences for exact phone leak comparison in the analyzer.
     pub fn normalized_phone_digits(&self) -> Vec<String> {
         let mut out = Vec::new();
         for p in &self.phones {
             if let Some((cc, nat, raw_digits)) = self.parse_phone_parts(p) {
                 let mut forms = vec![nat.clone()];
-                if cc != "1" {
-                    forms.push(format!("0{}", nat));
+                if cc.is_empty() {
+                    if nat.len() == 10 {
+                        forms.push(format!("0{}", nat));
+                    }
+                } else {
+                    if cc != "1" {
+                        forms.push(format!("0{}", nat));
+                    }
+                    forms.push(format!("{}{}", cc, nat));
+                    forms.push(format!("0{}{}", cc, nat));
+                    forms.push(format!("00{}{}", cc, nat));
                 }
-                forms.push(format!("{}{}", cc, nat));
-                forms.push(format!("0{}{}", cc, nat));
-                forms.push(format!("00{}{}", cc, nat));
                 if !forms.contains(&raw_digits) {
                     forms.push(raw_digits);
                 }
@@ -479,15 +502,23 @@ pub fn generate_dorks(target: &ScanTarget) -> Vec<DorkQuery> {
             .map(|p| format!("\"{}\"", p))
             .collect::<Vec<_>>()
             .join(" OR ");
-        let cc_display = format!("+{}", target.country_code_digits());
+        let cc_digits = target.country_code_digits();
+        let desc = if cc_digits.is_empty() {
+            format!(
+                "Independent phone dork without country code ({})",
+                target.phones.join(", ")
+            )
+        } else {
+            format!(
+                "Independent phone dork with (+{}) & without country code ({})",
+                cc_digits,
+                target.phones.join(", ")
+            )
+        };
         dorks.push(DorkQuery {
             category: DorkCategory::ContactAndPii,
             query: phone_clause.clone(),
-            description: format!(
-                "Independent phone dork with ({}) & without country code ({})",
-                cc_display,
-                target.phones.join(", ")
-            ),
+            description: desc,
         });
 
         // For Phone-only (or Email+Phone without Name), also add a dedicated PDF/Excel/CSV leak dork for the phone
@@ -593,10 +624,15 @@ pub fn generate_dorks(target: &ScanTarget) -> Vec<DorkQuery> {
 
         // 4f. Optional: Discover ALL Phone Number Leaks Associated with Name
         if target.phone_scope == LeakScope::AllAssociated {
-            let cc_plus = format!("+{}", target.country_code_digits());
+            let cc_digits = target.country_code_digits();
+            let phone_kw_query = if cc_digits.is_empty() {
+                format!("\"{}\" (\"phone\" OR \"mobile\" OR \"contact\")", forward_name)
+            } else {
+                format!("\"{}\" (\"phone\" OR \"mobile\" OR \"+{}\")", forward_name, cc_digits)
+            };
             dorks.push(DorkQuery {
                 category: DorkCategory::ContactAndPii,
-                query: format!("\"{}\" (\"phone\" OR \"mobile\" OR \"{}\")", forward_name, cc_plus),
+                query: phone_kw_query,
                 description:
                     "Google dork discovering all phone number leaks associated with full name"
                         .to_string(),
@@ -690,5 +726,35 @@ mod tests {
         assert!(!target.matches_phone_digits("9876500000"));
         assert!(target.matches_target_email("janedoe@gmail.com"));
         assert!(!target.matches_target_email("other@gmail.com"));
+    }
+
+    #[test]
+    fn test_phone_none_and_custom_country_codes() {
+        let mut target = ScanTarget {
+            full_name: String::new(),
+            aliases: vec![],
+            usernames: vec![],
+            context_keywords: vec![],
+            emails: vec![],
+            phones: vec!["9876543210".to_string()],
+            phone_country_code: "none".to_string(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
+            auto_handles: false,
+            strict_context: false,
+        };
+
+        let none_vars = target.phone_variants();
+        assert!(none_vars.contains(&"9876543210".to_string()));
+        assert!(!none_vars.iter().any(|v| v.starts_with('+')));
+        assert!(target.matches_phone_digits("9876543210"));
+        assert!(!target.matches_phone_digits("919876543210"));
+
+        target.phone_country_code = "+353".to_string();
+        let custom_vars = target.phone_variants();
+        assert!(custom_vars.contains(&"9876543210".to_string()));
+        assert!(custom_vars.contains(&"+353 9876543210".to_string()));
+        assert!(custom_vars.contains(&"+3539876543210".to_string()));
+        assert!(target.matches_phone_digits("3539876543210"));
     }
 }
