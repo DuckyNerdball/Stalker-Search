@@ -15,30 +15,9 @@
   let spinnerStep = 0;
   const SPINNER_FRAMES = ["◐", "◓", "◑", "◒"];
 
-  const BRIDGE_URLS = {
-    bridge_ping: "http://127.0.0.1:60067/stalker_ping",
-    bridge_status: "http://127.0.0.1:60067/stalker_status",
-    bridge_feed: "http://127.0.0.1:60067/stalker_feed",
-  };
-
-  async function directBridgeFallback(msg) {
-    const url = BRIDGE_URLS[msg.action];
-    if (!url) return { ok: false, text: "" };
-    try {
-      const opts =
-        msg.action === "bridge_ping"
-          ? { method: "GET" }
-          : {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify(msg.payload || {}),
-            };
-      const resp = await fetch(url, opts);
-      const text = await resp.text().catch(() => "");
-      return { ok: resp.ok, status: resp.status, text };
-    } catch (_) {
-      return { ok: false, status: 0, text: "" };
-    }
+  // Local requests must originate from the extension, never the visited page.
+  async function directBridgeFallback() {
+    return { ok: false, status: 0, text: "" };
   }
 
   function sendToBackground(msg) {

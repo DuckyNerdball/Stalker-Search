@@ -6,6 +6,7 @@ mod engines;
 mod listener;
 mod models;
 mod report;
+mod security;
 mod ui;
 
 use crate::analyzer::analyze_results;

@@ -26,3 +26,30 @@ test('dashboard clears companion and private permission after runtime disconnect
   assert.equal(dataset.stalkerCompanion, undefined);
   assert.equal(dataset.stalkerIncognitoAllowed, undefined);
 });
+
+test('heartbeat discovers a session token and supports the dashboard custom port', async () => {
+  const requests = [];
+  let messageHandler;
+  let poll;
+  const background = fs.readFileSync(path.join(__dirname, '../companion_extension/background.js'), 'utf8');
+  const context = {
+    URL,
+    browser: {
+      runtime: { onMessage: { addListener: fn => { messageHandler = fn; } } },
+      extension: { isAllowedIncognitoAccess: async () => true },
+    },
+    fetch: async (url, options) => {
+      requests.push({ url, options });
+      return { ok: true, json: async () => ({ token: 'session-token' }) };
+    },
+    setInterval: fn => { poll = fn; },
+  };
+  vm.runInNewContext(background, context);
+  await new Promise(setImmediate);
+  await messageHandler({ action: 'check_incognito_access' }, { url: 'http://127.0.0.1:40152/' });
+  await poll();
+  const session = requests.find(r => r.url === 'http://127.0.0.1:40152/api/session');
+  assert.equal(session.options.headers['X-Stalker-Companion'], '1');
+  const heartbeat = requests.find(r => r.url === 'http://127.0.0.1:40152/api/companion_heartbeat');
+  assert.equal(heartbeat.options.headers['X-Stalker-Token'], 'session-token');
+});

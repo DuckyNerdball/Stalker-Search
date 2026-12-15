@@ -1,0 +1,76 @@
+use rand::RngCore;
+
+pub fn new_token() -> String {
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+    let headers = request.split("\r\n\r\n").next()?;
+    let mut values = headers.lines().skip(1).filter_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case(name).then_some(value.trim())
+    });
+    let value = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    Some(value)
+}
+
+/// Loopback binding alone does not prevent requests originating from websites.
+pub fn trusted_request(request: &str, port: u16) -> bool {
+    if header(request, "Host") != Some(format!("127.0.0.1:{port}").as_str()) {
+        return false;
+    }
+    // Reject duplicate Origin headers as well as untrusted origins.
+    let origin_count = request
+        .split("\r\n\r\n")
+        .next()
+        .unwrap_or("")
+        .lines()
+        .filter(|line| {
+            line.split_once(':')
+                .map_or(false, |(key, _)| key.eq_ignore_ascii_case("Origin"))
+        })
+        .count();
+    match header(request, "Origin") {
+        None => origin_count == 0,
+        Some(origin) if origin == format!("http://127.0.0.1:{port}") => true,
+        Some(origin) => url::Url::parse(origin).map_or(false, |u| {
+            u.scheme() == "moz-extension"
+                && u.host_str().is_some()
+                && (u.path().is_empty() || u.path() == "/")
+                && u.query().is_none()
+                && u.fragment().is_none()
+        }),
+    }
+}
+
+pub const FORBIDDEN: &str =
+    "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_foreign_origins_rebinding_and_duplicate_headers() {
+        for extra in [
+            "Origin: https://example.org\r\n",
+            "Origin: null\r\n",
+            "Origin: http://127.0.0.1:7878\r\nOrigin: https://example.org\r\n",
+        ] {
+            assert!(!trusted_request(
+                &format!("POST /api/quit HTTP/1.1\r\nHost: 127.0.0.1:7878\r\n{extra}\r\n"),
+                7878
+            ));
+        }
+        assert!(!trusted_request(
+            "GET / HTTP/1.1\r\nHost: example.org:7878\r\n\r\n",
+            7878
+        ));
+        assert!(trusted_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: moz-extension://test-extension\r\n\r\n", 7878));
+    }
+}

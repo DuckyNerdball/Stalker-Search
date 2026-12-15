@@ -9,7 +9,7 @@
   const BRIDGE_PING = "http://127.0.0.1:60067/stalker_ping";
   const BRIDGE_FEED = "http://127.0.0.1:60067/stalker_feed";
   const BRIDGE_STATUS = "http://127.0.0.1:60067/stalker_status";
-  const UI_HEARTBEAT = "http://127.0.0.1:7878/api/companion_heartbeat";
+  const uiOrigins = new Set(["http://127.0.0.1:7878"]);
 
   if (!api || !api.runtime || !api.runtime.onMessage) {
     return;
@@ -36,17 +36,21 @@
 
   // Push live Firefox Companion & Private Window permission state to the local Stalker Search desktop app
   async function reportCompanionHeartbeat() {
-    try {
-      const incognitoAllowed = await queryIncognitoAllowed();
-      await fetch(UI_HEARTBEAT, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          installed: true,
-          incognito_allowed: incognitoAllowed,
-        }),
-      });
-    } catch (_) {}
+    const incognitoAllowed = await queryIncognitoAllowed();
+    await Promise.all([...uiOrigins].map(async (origin) => {
+      try {
+        const response = await fetch(`${origin}/api/session`, {
+          headers: { "X-Stalker-Companion": "1" },
+        });
+        if (!response.ok) return;
+        const { token } = await response.json();
+        await fetch(`${origin}/api/companion_heartbeat`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Stalker-Token": token },
+          body: JSON.stringify({ installed: true, incognito_allowed: incognitoAllowed }),
+        });
+      } catch (_) {}
+    }));
   }
   reportCompanionHeartbeat();
   setInterval(reportCompanionHeartbeat, 2000);
@@ -64,6 +68,7 @@
   }
 
   function sendBridgeRequest(url, options, sendResponse) {
+    options = { ...options, headers: { ...options.headers, "X-Stalker-Companion": "1" } };
     const promise = fetch(url, options)
       .then(async (resp) => {
         const text = await resp.text().catch(() => "");
@@ -84,6 +89,12 @@
     }
 
     if (message.action === "check_incognito_access") {
+      try {
+        const dashboard = new URL(sender.url);
+        if (dashboard.protocol === "http:" && dashboard.hostname === "127.0.0.1") {
+          uiOrigins.add(dashboard.origin);
+        }
+      } catch (_) {}
       return queryIncognitoAllowed().then((allowed) => ({
         installed: true,
         incognitoAllowed: allowed,

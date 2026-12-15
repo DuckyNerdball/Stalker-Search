@@ -146,36 +146,52 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
         launch_desktop_app_window(&url);
     }
 
+    let session_token = crate::security::new_token();
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             continue;
         };
 
+        let session_token = session_token.clone();
         tokio::spawn(async move {
             let Some(raw_req) = read_full_http_request(&mut socket).await else {
                 return;
             };
             let first_line = raw_req.lines().next().unwrap_or("");
+            let path = first_line.split_whitespace().nth(1).unwrap_or("");
+            let supplied_token = crate::security::header(&raw_req, "X-Stalker-Token");
+            let beacon_token = path == "/api/ui_closed"
+                && raw_req.split_once("\r\n\r\n").map(|(_, body)| body) == Some(session_token.as_str());
+            let session_request = first_line == "GET /api/session HTTP/1.1"
+                && crate::security::header(&raw_req, "X-Stalker-Companion") == Some("1");
+            if !crate::security::trusted_request(&raw_req, port)
+                || first_line.starts_with("OPTIONS ")
+                || (path.starts_with("/api/") && !session_request
+                    && supplied_token != Some(session_token.as_str()) && !beacon_token)
+            {
+                let _ = socket.write_all(crate::security::FORBIDDEN.as_bytes()).await;
+                return;
+            }
+            if session_request {
+                let body = serde_json::json!({"token": session_token}).to_string();
+                let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}", body.len(), body);
+                let _ = socket.write_all(response.as_bytes()).await;
+                return;
+            }
 
-            if first_line.starts_with("OPTIONS ") {
-                let resp = "HTTP/1.1 200 OK\r\n\
-                            Access-Control-Allow-Origin: *\r\n\
-                            Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                            Access-Control-Allow-Headers: Content-Type\r\n\
-                            Access-Control-Allow-Private-Network: true\r\n\
-                            Connection: close\r\n\
-                            Content-Length: 0\r\n\r\n";
-                let _ = socket.write_all(resp.as_bytes()).await;
-            } else if first_line.starts_with("GET / ") || first_line.starts_with("GET /index.html")
+
+            if first_line.starts_with("GET / ") || first_line.starts_with("GET /index.html")
             {
                 LAST_UI_POLL_MS.store(now_epoch_ms(), Ordering::Relaxed);
-                let body = INDEX_HTML.as_bytes();
+                let html = INDEX_HTML.replace("__STALKER_SESSION_TOKEN__", &session_token);
+                let body = html.as_bytes();
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\n\
                      Content-Type: text/html; charset=utf-8\r\n\
-                     Access-Control-Allow-Origin: *\r\n\
                      Cache-Control: no-store, no-cache, must-revalidate\r\n\
                      X-Content-Type-Options: nosniff\r\n\
+                     X-Frame-Options: DENY\r\n\
+                     Referrer-Policy: no-referrer\r\n\
                      Connection: close\r\n\
                      Content-Length: {}\r\n\r\n",
                     body.len()
@@ -189,7 +205,6 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                 let resp = format!(
                     "HTTP/1.1 200 OK\r\n\
                      Content-Type: application/json\r\n\
-                     Access-Control-Allow-Origin: *\r\n\
                      Cache-Control: no-store\r\n\
                      Connection: close\r\n\
                      Content-Length: {}\r\n\r\n{}",
@@ -206,8 +221,6 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                     update_companion_heartbeat(hb.incognito_allowed);
                 }
                 let resp = "HTTP/1.1 200 OK\r\n\
-                            Access-Control-Allow-Origin: *\r\n\
-                            Access-Control-Allow-Private-Network: true\r\n\
                             Connection: close\r\n\
                             Content-Length: 2\r\n\r\nok";
                 let _ = socket.write_all(resp.as_bytes()).await;
@@ -556,6 +569,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <meta name="stalker-session-token" content="__STALKER_SESSION_TOKEN__">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Stalker Search</title>
   <style>
@@ -1573,6 +1587,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   </main>
 
   <script>
+    const sessionToken = document.querySelector('meta[name="stalker-session-token"]').content;
+    function apiFetch(url, options = {}) {
+      return fetch(url, { ...options, headers: { ...options.headers, 'X-Stalker-Token': sessionToken } });
+    }
+
     (function () {
       const form = document.getElementById('scan-form');
       const nameInput = document.getElementById('full-name');
@@ -1666,7 +1685,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         statusStopBtn.textContent = 'Stopping...';
         statusText.textContent = 'Stopping search and finalizing collected results...';
         try {
-          await fetch('/api/stop', { method: 'POST' });
+          await apiFetch('/api/stop', { method: 'POST' });
         } catch (_) {}
       }
 
@@ -1742,7 +1761,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       async function pollBackendCompanionState() {
         try {
-          const resp = await fetch('/api/status');
+          const resp = await apiFetch('/api/status');
           if (!resp.ok) return;
           const st = await resp.json();
           if (st.companion_connected) {
@@ -1774,7 +1793,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       window.addEventListener('pagehide', () => {
         try {
-          navigator.sendBeacon('/api/ui_closed');
+          navigator.sendBeacon('/api/ui_closed', sessionToken);
         } catch (_) {}
       });
 
@@ -1782,7 +1801,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       if (quitBtn) {
         quitBtn.addEventListener('click', async () => {
           try {
-            await fetch('/api/quit', { method: 'POST' });
+            await apiFetch('/api/quit', { method: 'POST' });
           } catch (_) {}
           try {
             window.close();
@@ -1863,7 +1882,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       purgeBtn.addEventListener('click', async () => {
         try {
-          const resp = await fetch('/api/clean', { method: 'POST' });
+          const resp = await apiFetch('/api/clean', { method: 'POST' });
           const data = await resp.json();
           form.reset();
           resultsSection.hidden = true;
@@ -1936,7 +1955,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         if (browserMode === 'open_google' || browserMode === 'incognito') {
           statusPoller = setInterval(async () => {
             try {
-              const sResp = await fetch('/api/status');
+              const sResp = await apiFetch('/api/status');
               if (!sResp.ok) return;
               const st = await sResp.json();
               if (st.status_message) {
@@ -1979,7 +1998,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             deep_verify: deepVerifyInput.checked,
           };
 
-          const resp = await fetch('/api/scan', {
+          const resp = await apiFetch('/api/scan', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload),

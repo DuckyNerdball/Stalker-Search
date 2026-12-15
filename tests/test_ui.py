@@ -1,6 +1,7 @@
 """Local HTTP regression checks. Run cargo build, then python -m unittest discover -s tests."""
 import http.client
 import json
+import re
 from pathlib import Path
 import socket
 import subprocess
@@ -20,7 +21,8 @@ class UiServerTests(unittest.TestCase):
         self.addCleanup(self.stop_server)
         for _ in range(100):
             try:
-                self.request('GET', '/api/status')
+                _, html = self.request('GET', '/')
+                self.token = re.search(r'name="stalker-session-token" content="([a-f0-9]+)"', html).group(1)
                 return
             except OSError:
                 if self.server.poll() is not None:
@@ -36,7 +38,9 @@ class UiServerTests(unittest.TestCase):
     def request(self, method, path, body=None, headers=None):
         connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
         try:
-            connection.request(method, path, body, headers or {})
+            auth = {'X-Stalker-Token': self.token} if hasattr(self, 'token') else {}
+            auth.update(headers or {})
+            connection.request(method, path, body, auth)
             response = connection.getresponse()
             return response.status, response.read().decode()
         finally:
@@ -53,6 +57,25 @@ class UiServerTests(unittest.TestCase):
                 self.assertIn('Failed to bind', body)
                 _, body = self.request('GET', '/api/status')
                 self.assertFalse(json.loads(body)['active'])
+
+    def test_foreign_origin_and_missing_token_cannot_stop_or_quit(self):
+        for path in ['/api/stop', '/api/quit', '/api/clean', '/api/ui_closed']:
+            status, _ = self.request('POST', path, '', {'Origin': 'https://untrusted.example'})
+            self.assertEqual(status, 403)
+            status, _ = self.request('POST', path, '', {'X-Stalker-Token': ''})
+            self.assertEqual(status, 403)
+        self.assertIsNone(self.server.poll())
+        self.assertEqual(self.request('POST', '/api/stop')[0], 200)
+
+    def test_session_discovery_requires_companion_header_and_trusted_origin(self):
+        self.assertEqual(self.request('GET', '/api/session', headers={'X-Stalker-Token': ''})[0], 403)
+        self.assertEqual(self.request('GET', '/api/session', headers={
+            'X-Stalker-Companion': '1', 'Origin': 'https://untrusted.example'})[0], 403)
+        status, body = self.request('GET', '/api/session', headers={'X-Stalker-Companion': '1'})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)['token'], self.token)
+        self.assertEqual(self.request('GET', '/', headers={'Host': 'attacker.example'})[0], 403)
+
 
 
 if __name__ == '__main__':

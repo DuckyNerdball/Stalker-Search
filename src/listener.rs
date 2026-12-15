@@ -243,8 +243,6 @@ async fn write_plain_response(socket: &mut TcpStream, body: &str) {
     let resp = format!(
         "HTTP/1.1 200 OK\r\n\
          Content-Type: text/plain\r\n\
-         Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Private-Network: true\r\n\
          Connection: close\r\n\
          Content-Length: {}\r\n\r\n{}",
         body.len(),
@@ -262,20 +260,14 @@ async fn handle_bridge_connection(
         return;
     };
     let first_line = raw_req.lines().next().unwrap_or("");
-
-    // Handle CORS Preflight (`OPTIONS`)
-    if first_line.starts_with("OPTIONS ") {
-        let resp = "HTTP/1.1 200 OK\r\n\
-                    Access-Control-Allow-Origin: *\r\n\
-                    Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-                    Access-Control-Allow-Headers: Content-Type\r\n\
-                    Access-Control-Allow-Private-Network: true\r\n\
-                    Connection: close\r\n\
-                    Content-Length: 0\r\n\r\n";
-        let _ = socket.write_all(resp.as_bytes()).await;
-        let _ = socket.shutdown().await;
+    let port = socket.local_addr().map(|addr| addr.port()).unwrap_or(0);
+    if !crate::security::trusted_request(&raw_req, port)
+        || crate::security::header(&raw_req, "X-Stalker-Companion") != Some("1")
+    {
+        let _ = socket.write_all(crate::security::FORBIDDEN.as_bytes()).await;
         return;
     }
+
 
     // Handle Health Ping (`GET /stalker_ping`)
     if first_line.starts_with("GET /stalker_ping") {
@@ -593,7 +585,7 @@ mod tests {
             tab_tasks.push(tokio::spawn(async move {
                 // 1. Ping
                 let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-                s1.write_all(b"GET /stalker_ping HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+                s1.write_all(format!("GET /stalker_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\n\r\n").as_bytes())
                     .await
                     .unwrap();
                 let mut r1 = String::new();
@@ -605,7 +597,7 @@ mod tests {
                 let status_body = r#"{"status":"crawling","message":"Page 1","page":1,"hits":1}"#;
                 let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let req2 = format!(
-                    "POST /stalker_status HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                    "POST /stalker_status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nContent-Length: {}\r\n\r\n{}",
                     status_body.len(),
                     status_body
                 );
@@ -621,7 +613,7 @@ mod tests {
                 );
                 let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let req3 = format!(
-                    "POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n{}",
+                    "POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nContent-Length: {}\r\n\r\n{}",
                     feed_body.len(),
                     feed_body
                 );
