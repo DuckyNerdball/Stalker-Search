@@ -6,7 +6,7 @@ Stalker Search helps you find what is publicly exposed under your name, email, o
 
 Depending on your inputs and search mode, it uses:
 
-- **Web searches:** Targeted Google searches collected through the Firefox companion, plus background searches through DuckDuckGo and optionally a configured SearXNG instance. Reddit coverage uses indexed public pages, not its authenticated API.
+- **Web searches:** Targeted Google searches collected through the Firefox companion, plus background searches through DuckDuckGo and optionally a configured SearXNG instance.
 - **22 public APIs and feeds:** GitHub, GitLab, Stack Exchange (Stack Overflow), npm, crates.io, Docker Hub, Hacker News (Algolia), Google News RSS, arXiv, OpenAlex, ORCID, Semantic Scholar, Crossref, Internet Archive, Wikipedia, Wikidata, Keybase, Bluesky, DataCite, public Google Calendar feeds, Gravatar, and keys.openpgp.org.
 
 > **Disclaimer:** For defensive privacy awareness and authorized use only (personal self audits, authorized investigations, penetration testing, or security research). Do not use for harassment, stalking, or unauthorized surveillance.
@@ -88,6 +88,22 @@ Use the companion from the same release or source checkout; older builds cannot 
    - **Background APIs Only**: Uses public datasets and background web searches without opening browser tabs or requiring the companion. Provider failures appear as warnings; results may be incomplete.
 
 ---
+
+### Optional: Use SearXNG
+
+DuckDuckGo works by default. To use SearXNG, connect an existing instance or start one locally with [Docker installed and running](https://docs.searxng.org/admin/installation-docker.html):
+
+```sh
+docker run -d --name searxng -p 127.0.0.1:8080:8080 -v searxng-config:/etc/searxng -v searxng-data:/var/cache/searxng docker.io/searxng/searxng:latest
+```
+
+Open `http://127.0.0.1:8080` and check that a search works. From the Stalker Search project folder, save that address:
+
+```sh
+cargo run --release -- config set --engine searxng --url http://127.0.0.1:8080
+```
+
+On Windows, use `.\stalker-search.exe config set --engine searxng --url http://127.0.0.1:8080` instead. Replace the URL if your instance runs elsewhere. Restart Stalker Search, select **Background APIs Only**, and start a scan. No companion or API key is needed. After stopping the container, start it again with `docker start searxng`.
 
 ## Privacy & Credits
 
