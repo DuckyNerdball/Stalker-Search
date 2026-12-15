@@ -4,6 +4,11 @@ A free, open source, zero telemetry, local personal privacy and OSINT scanner bu
 
 Stalker Search helps you find what is publicly exposed under your name, email, or phone number (10 digit, 11 digit, and `+91` or country code formats) so you can remove leaked documents, public calendars, profiles, and contact details before a stalker finds them.
 
+Depending on your inputs and search mode, it uses:
+
+- **Web searches:** Targeted Google searches collected through the Firefox companion, plus background searches through DuckDuckGo, Brave Search, and optionally a configured SearXNG instance.
+- **Public APIs and feeds:** GitHub, GitLab, Stack Exchange (Stack Overflow), npm, crates.io, Docker Hub, Reddit, Hacker News (Algolia), Google News RSS, arXiv, OpenAlex, ORCID, Semantic Scholar, Crossref, Internet Archive, Wikipedia, Wikidata, Keybase, public Google Calendar feeds, Gravatar, and keys.openpgp.org.
+
 > **Disclaimer:** For defensive privacy awareness and authorized use only (personal self audits, authorized investigations, penetration testing, or security research). Do not use for harassment, stalking, or unauthorized surveillance.
 
 ![Stalker Search Interface](docs/preview.jpg)
@@ -86,8 +91,8 @@ Use the companion from the same release or source checkout; older builds cannot 
 
 ## Privacy & Credits
 
-- **100% Free & Zero Telemetry**: Runs on `127.0.0.1` with no project operated backend or telemetry. Searches send identifiers to external providers, which may log requests. Browser searches may use existing cookies.
-- **Inspiration**: Inspired in part by **[mxrch/GHunt](https://github.com/mxrch/GHunt)** for local browser companion architecture and email and calendar pivoting.
+- **100% Free & Zero Telemetry**: Runs on `127.0.0.1` with no project operated backend or telemetry. Searches send identifiers to external providers (including Google), which may log requests. Browser searches may use existing cookies.
+- **Inspiration**: Inspired in part by **[mxrch/GHunt](https://github.com/mxrch/GHunt)** for local browser companion architecture.
 
 
 ## Development checks
