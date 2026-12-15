@@ -779,9 +779,14 @@
   if (window.location.hostname === "127.0.0.1") {
     function syncDashboardStatus() {
       sendToBackground({ action: "check_incognito_access" }).then((reply) => {
-        document.documentElement.dataset.stalkerCompanion = "active";
-        document.documentElement.dataset.stalkerIncognitoAllowed =
-          reply && reply.incognitoAllowed ? "true" : "false";
+        if (reply && reply.installed) {
+          document.documentElement.dataset.stalkerCompanion = "active";
+          document.documentElement.dataset.stalkerIncognitoAllowed =
+            reply.incognitoAllowed ? "true" : "false";
+        } else {
+          delete document.documentElement.dataset.stalkerCompanion;
+          delete document.documentElement.dataset.stalkerIncognitoAllowed;
+        }
       });
     }
     syncDashboardStatus();

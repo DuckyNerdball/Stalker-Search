@@ -1751,6 +1751,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 ? 'true'
                 : 'false';
             }
+          } else {
+            delete document.documentElement.dataset.stalkerCompanion;
+            delete document.documentElement.dataset.stalkerIncognitoAllowed;
           }
         } catch (_) {}
       }

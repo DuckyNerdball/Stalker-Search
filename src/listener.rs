@@ -6,7 +6,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
@@ -61,7 +61,11 @@ pub fn request_scan_stop() {
     CANCEL_NOTIFY.notify_waiters();
 }
 
+static LAST_HEARTBEAT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+const HEARTBEAT_TTL: Duration = Duration::from_secs(8);
+
 pub fn update_companion_heartbeat(incognito_allowed: bool) {
+    *LAST_HEARTBEAT.lock().unwrap() = Some(Instant::now());
     if let Ok(mut st) = LIVE_STATE.lock() {
         st.companion_connected = true;
         st.incognito_allowed = Some(incognito_allowed);
@@ -98,10 +102,17 @@ pub fn mark_scan_finished() {
 }
 
 pub fn get_scan_live_state() -> CompanionLiveState {
-    LIVE_STATE
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default()
+    let heartbeat = *LAST_HEARTBEAT.lock().unwrap();
+    let mut state = LIVE_STATE.lock().map(|s| s.clone()).unwrap_or_default();
+    apply_heartbeat_expiry(&mut state, heartbeat, Instant::now());
+    state
+}
+
+fn apply_heartbeat_expiry(state: &mut CompanionLiveState, heartbeat: Option<Instant>, now: Instant) {
+    if heartbeat.map_or(true, |last| now.saturating_duration_since(last) >= HEARTBEAT_TTL) {
+        state.companion_connected = false;
+        state.incognito_allowed = None;
+    }
 }
 
 fn default_true() -> bool {
@@ -482,6 +493,17 @@ pub async fn accept_companion_results(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heartbeat_expires_and_clears_private_permission() {
+        let now = Instant::now();
+        let mut state = CompanionLiveState { companion_connected: true, incognito_allowed: Some(true), ..Default::default() };
+        apply_heartbeat_expiry(&mut state, Some(now), now + HEARTBEAT_TTL - Duration::from_millis(1));
+        assert!(state.companion_connected);
+        apply_heartbeat_expiry(&mut state, Some(now), now + HEARTBEAT_TTL);
+        assert!(!state.companion_connected);
+        assert_eq!(state.incognito_allowed, None);
+    }
 
     #[tokio::test]
     async fn test_concurrent_11_tabs_sync_without_drops() {
