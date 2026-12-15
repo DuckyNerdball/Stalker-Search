@@ -457,10 +457,11 @@ async fn evaluate_single_hit(
     if deep_verify && !is_binary_doc && !is_protected && !is_scan_cancelled() {
         if let Ok(_permit) = semaphore.acquire().await {
             if !is_scan_cancelled() {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                if let Some(page_body) =
+                let page_body = crate::listener::cancel_on_stop(async {
+                    tokio::time::sleep(Duration::from_millis(300)).await;
                     fetch_visible_text_safely(client, &hit.canonical_url).await
-                {
+                }).await.flatten();
+                if let Some(page_body) = page_body {
                     let body_lower = page_body.to_lowercase();
                     let name_on_page = target
                         .exact_name_variants()

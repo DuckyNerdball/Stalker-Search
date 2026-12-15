@@ -478,6 +478,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
 
     let raw_hits_count = all_raw_results.len();
     let findings = analyze_results(all_raw_results, &target, req.deep_verify && !was_stopped).await;
+    let was_stopped = is_scan_cancelled();
     mark_scan_finished();
 
     let high_risk = findings

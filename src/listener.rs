@@ -52,6 +52,18 @@ pub async fn wait_until_cancelled() {
     }
 }
 
+/// Drops in-flight work when Stop is requested, including requests already awaiting a response.
+pub async fn cancel_on_stop<F: std::future::Future>(work: F) -> Option<F::Output> {
+    tokio::select! {
+        biased;
+        _ = wait_until_cancelled() => None,
+        result = work => Some(result),
+    }
+}
+
+#[cfg(test)]
+pub static TEST_SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub fn request_scan_stop() {
     SCAN_CANCELLED.store(true, Ordering::SeqCst);
     if let Ok(mut st) = LIVE_STATE.lock() {
@@ -547,7 +559,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stop_cancels_pending_work_and_does_not_start_later_work() {
+        let _guard = TEST_SCAN_LOCK.lock().await;
+        SCAN_CANCELLED.store(false, Ordering::SeqCst);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let work = tokio::spawn(cancel_on_stop(async {
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        started_rx.await.unwrap();
+        request_scan_stop();
+        assert!(tokio::time::timeout(Duration::from_millis(200), work).await.unwrap().unwrap().is_none());
+        assert!(cancel_on_stop(async { panic!("work must not start after Stop") }).await.is_none());
+        SCAN_CANCELLED.store(false, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
     async fn test_concurrent_11_tabs_sync_without_drops() {
+        let _guard = TEST_SCAN_LOCK.lock().await;
         SCAN_CANCELLED.store(false, Ordering::SeqCst);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();

@@ -1,7 +1,7 @@
 use crate::dorks::ScanTarget;
 use crate::engines::searxng::SearxngSearch;
 use crate::engines::SearchEngine;
-use crate::listener::is_scan_cancelled;
+use crate::listener::{cancel_on_stop, is_scan_cancelled};
 use crate::models::{DorkCategory, DorkQuery, LeakScope, RawSearchResult};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -2564,7 +2564,9 @@ pub async fn run_second_stage_email_pivot(
     let label = target.display_label();
     let mut pivot_hits = Vec::new();
     for email in discovered_emails.into_iter().take(4) {
-        let mut h = probe_email_identity_endpoints(&client, &email, &label).await;
+        let Some(mut h) = cancel_on_stop(
+            probe_email_identity_endpoints(&client, &email, &label)
+        ).await else { break; };
         pivot_hits.append(&mut h);
     }
 
