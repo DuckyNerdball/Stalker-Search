@@ -12,7 +12,7 @@ Stalker Search helps you find what is publicly exposed under your name, email, o
 
 ## Supported Browsers
 
-Works only with **Firefox based browsers** (**LibreWolf** is used and recommended by me, along with **Mozilla Firefox**, **Zen Browser**, **Floorp**, **Waterfox**, and **Mullvad Browser**).
+Companion scanning requires **Firefox 140+** or a compatible browser: **LibreWolf**, **Zen Browser**, **Floorp**, **Waterfox**, or **Mullvad Browser**. Background scanning needs no extension.
 
 > **Important: Keep ONLY the browser where you loaded the companion addon open (close other browsers before scanning) so Stalker Search does not open scan tabs in the wrong browser.**
 
@@ -57,7 +57,7 @@ Works only with **Firefox based browsers** (**LibreWolf** is used and recommende
 
 ## Step 2: Add the Companion Extension
 
-You can install the signed addon from Mozilla or load it as a **Temporary Addon** (Temporary mode is preferred if you only want the extension in memory for one session so it is removed when you close the browser):
+Use the companion from the same release or source checkout; older builds cannot authenticate to the updated app. Install the matching signed addon or load a **Temporary Addon**, which is removed when Firefox closes:
 
 - **Direct Install from Mozilla Addons:**
 
@@ -74,29 +74,27 @@ You can install the signed addon from Mozilla or load it as a **Temporary Addon*
 
 1. Keep only your companion browser open and launch Stalker Search (`cargo run --release` on Linux, `stalker-search.exe` on Windows, or open **`http://127.0.0.1:7878`**). To run on a custom port instead of `7878`, pass `ui --port <PORT>` (for example `cargo run --release -- ui --port 40152` or `stalker-search.exe ui --port 40152`).
 2. Enter any combination of **Name**, **Email / Gmail**, or **Phone Number** (each identifier is searched independently with targeted Google dorks and public APIs):
-   - **Country Code Selector**: Choose a country code (`+91`, `+1`, `+44`, `+49`, `+61`, etc.) to automatically search both with and without the country code.
+   - **Country Code Selector**: Choose a preset or **Custom (+...)** to search with and without a country code, or **No CC** for unprefixed formats.
    - **Email & Phone Leak Scopes**: Choose whether to only check if your entered Gmail or phone number is leaked, or also discover all other Gmail addresses or phone numbers associated with the Name.
    - **Context**: Add comma separated context keywords (college, city, or company) to narrow common names.
 3. Choose a Search Mode and click **Search Footprint** (use **Stop Search** at any time to halt mid scan and review results collected so far):
-   - **Open Google Search (Faster)**: Uses your active browser to avoid CAPTCHAs, scans up to 10 Google pages per query, deletes the searched URLs from browser history, and auto closes the tabs once synced.
-   - **Incognito Search (Private)**: Opens searches in a Private window so queries are not tied to a Google account or local history (use a **VPN** with this mode to hide lookups from your DNS, ISP, and IP logs). If Google asks to **"Verify you are human"** in the Private tab, complete the check inside that tab and it will finish scanning and auto close the tabs.
-   - **Background APIs Only**: Queries 18 public datasets (GitHub, Reddit, News RSS, arXiv, OpenAlex, ORCID, Google Calendar `.ics`, Gravatar, OpenPGP, etc.) without opening browser tabs.
+   - **Open Google Search (Faster)**: Scans up to 10 Google pages per query, clears scanned URLs from browser history, and closes scan tabs after syncing. Complete any CAPTCHA manually in the tab.
+   - **Incognito Search (Private)**: Uses a Private window without saving local browsing history. It does not make searches anonymous. Background API requests still run outside that window. Complete any verification manually in the tab.
+   - **Background APIs Only**: Uses public datasets and background web searches without opening browser tabs or requiring the companion.
 
 ---
 
 ## Privacy & Credits
 
-- **100% Free & Zero Telemetry**: Runs on `127.0.0.1` with zero cookies, analytics, or external servers. Use a **VPN** with **Incognito Search** if you want to hide outbound search requests from your DNS and ISP.
+- **100% Free & Zero Telemetry**: Runs on `127.0.0.1` with no project operated backend or telemetry. Searches send identifiers to external providers, which may log requests. Browser searches may use existing cookies.
 - **Inspiration**: Inspired in part by **[mxrch/GHunt](https://github.com/mxrch/GHunt)** for local browser companion architecture and email and calendar pivoting.
 
 
 ## Development checks
 
-When testing changes from source, load `companion_extension/manifest.json` from
-that same checkout. Older companion builds cannot authenticate to the updated
-local bridge. Scan-tab credentials use the extension's in-memory session storage;
-ordinary Google tabs are not collected or closed. For `scan --listen` without
-`--open-google`, open the scan links printed by the CLI.
+Scan tab credentials stay in extension memory; ordinary Google tabs are not
+collected or closed. For `scan --listen` without `--open-google`, open the scan
+links printed by the CLI.
 
 Run the local regression checks with:
 
@@ -111,5 +109,5 @@ The optional `tests/firefox_smoke.py` check requires Firefox, OpenSSL, Selenium,
 and its WebDriver driver. Run it after `cargo build` in a Python environment with
 Selenium available. It uses a temporary browser profile and local HTTPS search
 fixtures; no Google search traffic is forwarded to the internet. It checks
-custom-port pairing, authenticated controls, scan-tab isolation, result delivery,
+custom port pairing, authenticated controls, scan tab isolation, result delivery,
 and connection expiry. Ports used by the local app and bridge must be available.
