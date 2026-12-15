@@ -21,6 +21,15 @@ use tokio::net::TcpListener;
 
 pub const DEFAULT_UI_PORT: u16 = 7878;
 
+static SCAN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+struct ScanGuard;
+impl Drop for ScanGuard {
+    fn drop(&mut self) {
+        mark_scan_finished();
+    }
+}
+
 static LAST_UI_POLL_MS: AtomicU64 = AtomicU64::new(0);
 
 fn now_epoch_ms() -> u64 {
@@ -323,6 +332,9 @@ fn split_csv(input: &str) -> Vec<String> {
 }
 
 async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
+    let _scan_lock = SCAN_LOCK
+        .try_lock()
+        .map_err(|_| anyhow::anyhow!("A scan is already running."))?;
     let full_name = req.name.trim().to_string();
     let aliases = split_csv(&req.aliases);
     let emails = split_csv(&req.email);
@@ -362,6 +374,12 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         0
     };
 
+    let companion_listener = if open_google || incognito {
+        Some(bind_companion_listener(DEFAULT_COMPANION_PORT).await?)
+    } else {
+        None
+    };
+
     set_scan_live_state(
         true,
         &req.browser_mode,
@@ -375,8 +393,8 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         },
     );
 
-    let companion_task = if open_google || incognito {
-        let listener = bind_companion_listener(DEFAULT_COMPANION_PORT).await?;
+    let _scan_guard = ScanGuard;
+    let companion_task = if let Some(listener) = companion_listener {
         Some(tokio::spawn(async move {
             accept_companion_results(listener, DEFAULT_COMPANION_PORT, expected_tabs, 120)
                 .await
@@ -2215,3 +2233,17 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 </body>
 </html>
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_overlapping_scan_without_changing_state() {
+        let _lock = SCAN_LOCK.lock().await;
+        let req =
+            serde_json::from_str(r#"{"name":"Example Person","browser_mode":"none"}"#).unwrap();
+        let error = execute_ui_scan(req).await.unwrap_err();
+        assert!(error.to_string().contains("already running"));
+    }
+}
