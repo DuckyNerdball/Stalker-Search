@@ -37,6 +37,7 @@ test('heartbeat discovers a session token and supports the dashboard custom port
     browser: {
       runtime: { onMessage: { addListener: fn => { messageHandler = fn; } } },
       extension: { isAllowedIncognitoAccess: async () => true },
+      tabs: { onRemoved: { addListener() {} } },
     },
     fetch: async (url, options) => {
       requests.push({ url, options });
@@ -52,4 +53,76 @@ test('heartbeat discovers a session token and supports the dashboard custom port
   assert.equal(session.options.headers['X-Stalker-Companion'], '1');
   const heartbeat = requests.find(r => r.url === 'http://127.0.0.1:40152/api/companion_heartbeat');
   assert.equal(heartbeat.options.headers['X-Stalker-Token'], 'session-token');
+});
+
+function backgroundHarness(storage = {}) {
+  const calls = { requests: [], closed: [], deleted: [] };
+  let handler;
+  const background = fs.readFileSync(path.join(__dirname, '../companion_extension/background.js'), 'utf8');
+  vm.runInNewContext(background, {
+    URL, URLSearchParams, setInterval() {},
+    browser: {
+      runtime: { onMessage: { addListener: fn => { handler = fn; } } },
+      extension: { isAllowedIncognitoAccess: async () => false },
+      storage: { session: {
+        get: async key => ({ [key]: storage[key] }),
+        set: async value => Object.assign(storage, value),
+        remove: async key => { delete storage[key]; },
+      } },
+      tabs: { remove: async id => calls.closed.push(id), onRemoved: { addListener() {} } },
+      history: { deleteUrl: async ({ url }) => calls.deleted.push(url) },
+    },
+    fetch: async (url, options) => {
+      calls.requests.push({ url, options });
+      if (url.endsWith('/api/session')) return { ok: true, json: async () => ({ token: 'ui-token' }) };
+      return { ok: true, status: 200, text: async () => 'stalker_pong' };
+    },
+  });
+  return { calls, handler, storage };
+}
+
+const scanToken = 'a'.repeat(64);
+function sender(url, id = 7) { return { url, frameId: 0, tab: { id, incognito: false } }; }
+
+test('ordinary tabs cannot ping, feed, delete history, or close', async () => {
+  const { handler, calls } = backgroundHarness();
+  for (const action of ['bridge_ping', 'bridge_feed', 'clean_history', 'close_tab']) {
+    const reply = await handler({ action }, sender('https://www.google.com/search?q=ordinary'));
+    assert.equal(reply.status, 403);
+  }
+  assert.equal(calls.requests.filter(r => r.url.includes(':60067')).length, 0);
+  assert.deepEqual(calls.closed, []);
+  assert.deepEqual(calls.deleted, []);
+});
+
+test('owned queries survive pagination and background restart; unrelated navigation loses ownership', async () => {
+  const first = backgroundHarness();
+  const initial = sender(`https://www.google.com/search?q=Example#stalker_token=${scanToken}`);
+  assert.equal((await first.handler({ action: 'bridge_ping' }, initial)).ok, true);
+  const resumed = backgroundHarness(first.storage);
+  const next = sender('https://www.google.com/search?q=Example&start=10');
+  assert.equal((await resumed.handler({ action: 'bridge_ping' }, next)).ok, true);
+  const request = resumed.calls.requests.find(r => r.url.includes(':60067'));
+  assert.equal(request.options.headers['X-Stalker-Scan'], scanToken);
+  await resumed.handler({ action: 'clean_history', urls: [next.url, 'https://www.google.com/search?q=unrelated'] }, next);
+  assert.deepEqual(resumed.calls.deleted, [next.url]);
+  assert.equal((await resumed.handler({ action: 'close_tab' }, sender('https://www.google.com/search?q=unrelated'))).status, 403);
+  assert.deepEqual(resumed.calls.closed, []);
+});
+
+test('owned verification pages are allowed only for the same continuing query', async () => {
+  const { handler, calls } = backgroundHarness();
+  const initial = sender(`https://www.google.com/search?q=Example#stalker_token=${scanToken}`);
+  await handler({ action: 'bridge_ping' }, initial);
+  const verify = sender(`https://www.google.com/sorry/index?continue=${encodeURIComponent('https://www.google.com/search?q=Example')}`);
+  assert.equal((await handler({ action: 'bridge_ping' }, verify)).ok, true);
+  await handler({ action: 'close_tab' }, verify);
+  assert.deepEqual(calls.closed, [7]);
+});
+
+test('an initial verification redirect can register the original scan credential', async () => {
+  const { handler } = backgroundHarness();
+  const continuation = `https://www.google.com/search?q=Example#stalker_token=${scanToken}`;
+  const verify = sender(`https://www.google.com/sorry/index?continue=${encodeURIComponent(continuation)}`);
+  assert.equal((await handler({ action: 'bridge_ping' }, verify)).ok, true);
 });

@@ -1,40 +1,21 @@
-// Stalker Search Companion Background Script
-// 1. Proxies localhost 127.0.0.1:60067 requests cleanly from extension origin
-//    so HTTPS-Only Mode or page CSP on Google never blocks local companion sync.
-// 2. Removes scanned Google Search URLs from local browser history after sync
-//    so even standard-window searches leave zero search history on the device.
-
+// Local companion transport and ownership checks for scan-created tabs.
 (function () {
   const api = typeof browser !== "undefined" ? browser : chrome;
-  const BRIDGE_PING = "http://127.0.0.1:60067/stalker_ping";
-  const BRIDGE_FEED = "http://127.0.0.1:60067/stalker_feed";
-  const BRIDGE_STATUS = "http://127.0.0.1:60067/stalker_status";
+  if (!api || !api.runtime || !api.runtime.onMessage) return;
+
   const uiOrigins = new Set(["http://127.0.0.1:7878"]);
+  const bridgeUrls = {
+    bridge_ping: "http://127.0.0.1:60067/stalker_ping",
+    bridge_status: "http://127.0.0.1:60067/stalker_status",
+    bridge_feed: "http://127.0.0.1:60067/stalker_feed",
+  };
+  const denied = () => ({ ok: false, status: 403, text: "" });
 
-  if (!api || !api.runtime || !api.runtime.onMessage) {
-    return;
+  async function queryIncognitoAllowed() {
+    try { return Boolean(await api.extension.isAllowedIncognitoAccess()); }
+    catch (_) { return false; }
   }
 
-  function queryIncognitoAllowed() {
-    return new Promise((resolve) => {
-      if (api.extension && typeof api.extension.isAllowedIncognitoAccess === "function") {
-        try {
-          if (typeof browser !== "undefined") {
-            browser.extension
-              .isAllowedIncognitoAccess()
-              .then((allowed) => resolve(Boolean(allowed)))
-              .catch(() => resolve(false));
-            return;
-          }
-          api.extension.isAllowedIncognitoAccess((allowed) => resolve(Boolean(allowed)));
-          return;
-        } catch (_) {}
-      }
-      resolve(false);
-    });
-  }
-
-  // Push live Firefox Companion & Private Window permission state to the local Stalker Search desktop app
   async function reportCompanionHeartbeat() {
     const incognitoAllowed = await queryIncognitoAllowed();
     await Promise.all([...uiOrigins].map(async (origin) => {
@@ -47,7 +28,7 @@
         await fetch(`${origin}/api/companion_heartbeat`, {
           method: "POST",
           headers: { "Content-Type": "application/json", "X-Stalker-Token": token },
-          body: JSON.stringify({ installed: true, incognito_allowed: incognitoAllowed }),
+          body: JSON.stringify({ incognito_allowed: incognitoAllowed }),
         });
       } catch (_) {}
     }));
@@ -55,177 +36,102 @@
   reportCompanionHeartbeat();
   setInterval(reportCompanionHeartbeat, 2000);
 
-  function safeDeleteUrl(url) {
-    if (!api.history || typeof api.history.deleteUrl !== "function") return;
-    if (typeof url === "string" && url.startsWith("http")) {
-      try {
-        const res = api.history.deleteUrl({ url });
-        if (res && typeof res.catch === "function") {
-          res.catch(() => {});
-        }
-      } catch (_) {}
-    }
+  function searchUrl(raw) {
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "https:" || !(url.hostname === "google.com" || url.hostname.endsWith(".google.com"))) return null;
+      return url;
+    } catch (_) { return null; }
   }
 
-  function sendBridgeRequest(url, options, sendResponse) {
-    options = { ...options, headers: { ...options.headers, "X-Stalker-Companion": "1" } };
-    const promise = fetch(url, options)
-      .then(async (resp) => {
-        const text = await resp.text().catch(() => "");
-        return { ok: resp.ok, status: resp.status, text };
-      })
-      .catch(() => ({ ok: false, status: 0, text: "" }));
-
-    if (typeof browser !== "undefined") {
-      return promise;
-    }
-    promise.then((res) => sendResponse(res));
-    return true;
+  function matchesQuery(raw, query) {
+    const url = searchUrl(raw);
+    return Boolean(url && url.pathname === "/search" && url.searchParams.get("q") === query);
   }
 
-  api.runtime.onMessage.addListener((message, sender, sendResponse) => {
-    if (!message || typeof message.action !== "string") {
-      return false;
+  async function ownedScan(sender, register) {
+    if (!sender || !sender.tab || !Number.isInteger(sender.tab.id) || sender.frameId !== 0) return null;
+    const url = searchUrl(sender.url);
+    if (!url) return null;
+    const key = `scan-tab-${sender.tab.id}`;
+    const stored = await api.storage.session.get(key);
+    let scan = stored[key];
+    const queryUrl = url.pathname === "/search" ? url :
+      (url.pathname.startsWith("/sorry/") ? searchUrl(url.searchParams.get("continue")) : null);
+    const token = new URLSearchParams(url.hash.slice(1)).get("stalker_token") ||
+      (queryUrl && new URLSearchParams(queryUrl.hash.slice(1)).get("stalker_token"));
+    if (register && queryUrl && queryUrl.pathname === "/search" && token && /^[a-f0-9]{64}$/.test(token) && queryUrl.searchParams.has("q")) {
+      if (!scan || scan.token !== token) {
+        scan = { token, query: queryUrl.searchParams.get("q"), verified: false };
+        await api.storage.session.set({ [key]: scan });
+      }
     }
+    if (!scan) return null;
+    const continuesScan = url.pathname.startsWith("/sorry/")
+      && matchesQuery(url.searchParams.get("continue"), scan.query);
+    if (!matchesQuery(url.href, scan.query) && !continuesScan) {
+      await api.storage.session.remove(key);
+      return null;
+    }
+    return { key, scan };
+  }
 
+  async function handleMessage(message, sender) {
+    if (!message || typeof message.action !== "string") return denied();
     if (message.action === "check_incognito_access") {
       try {
         const dashboard = new URL(sender.url);
-        if (dashboard.protocol === "http:" && dashboard.hostname === "127.0.0.1") {
-          uiOrigins.add(dashboard.origin);
+        if (dashboard.protocol !== "http:" || dashboard.hostname !== "127.0.0.1") return denied();
+        uiOrigins.add(dashboard.origin);
+      } catch (_) { return denied(); }
+      await reportCompanionHeartbeat();
+      return { installed: true, incognitoAllowed: await queryIncognitoAllowed() };
+    }
+
+    const ownership = await ownedScan(sender, message.action === "bridge_ping");
+    if (!ownership) return denied();
+    const { key, scan } = ownership;
+    if (!scan.verified && message.action !== "bridge_ping") return denied();
+
+    if (bridgeUrls[message.action]) {
+      try {
+        const options = {
+          method: message.action === "bridge_ping" ? "GET" : "POST",
+          headers: { "X-Stalker-Companion": "1", "X-Stalker-Scan": scan.token },
+        };
+        if (options.method === "POST") {
+          options.headers["Content-Type"] = "application/json";
+          options.body = JSON.stringify({ ...message.payload, query: scan.query });
         }
-      } catch (_) {}
-      return queryIncognitoAllowed().then((allowed) => ({
-        installed: true,
-        incognitoAllowed: allowed,
-      }));
-    }
-
-    if (message.action === "close_tab") {
-      if (
-        sender &&
-        sender.tab &&
-        typeof sender.tab.id === "number" &&
-        api.tabs &&
-        typeof api.tabs.remove === "function"
-      ) {
-        try {
-          const p = api.tabs.remove(sender.tab.id);
-          if (p && typeof p.catch === "function") {
-            p.catch(() => {});
-          }
-        } catch (_) {}
-      }
-      if (typeof sendResponse === "function") {
-        sendResponse({ closed: true });
-      }
-      return false;
-    }
-
-    if (message.action === "bridge_ping") {
-      return sendBridgeRequest(BRIDGE_PING, { method: "GET" }, sendResponse);
-    }
-
-    if (message.action === "bridge_status") {
-      return sendBridgeRequest(
-        BRIDGE_STATUS,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(message.payload || {}),
-        },
-        sendResponse
-      );
-    }
-
-    if (message.action === "bridge_feed") {
-      return sendBridgeRequest(
-        BRIDGE_FEED,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(message.payload || {}),
-        },
-        sendResponse
-      );
+        const response = await fetch(bridgeUrls[message.action], options);
+        const text = await response.text();
+        if (message.action === "bridge_ping" && response.ok && text.trim() === "stalker_pong") {
+          scan.verified = true;
+          await api.storage.session.set({ [key]: scan });
+        }
+        return { ok: response.ok, status: response.status, text };
+      } catch (_) { return { ok: false, status: 0, text: "" }; }
     }
 
     if (message.action === "clean_history") {
-      if (sender && sender.tab && sender.tab.incognito) {
-        if (typeof sendResponse === "function") {
-          sendResponse({ cleaned: true, incognito: true });
-        }
-        return false;
+      if (!sender.tab.incognito && api.history && Array.isArray(message.urls)) {
+        // Only remove visited URLs for this owned query. Never search or purge unrelated history.
+        await Promise.all(message.urls.filter(raw => matchesQuery(raw, scan.query)).map(async url => {
+          try { await api.history.deleteUrl({ url }); } catch (_) {}
+        }));
       }
-
-      if (Array.isArray(message.urls)) {
-        for (const rawUrl of message.urls) {
-          safeDeleteUrl(rawUrl);
-        }
-      }
-
-      if (api.history && typeof api.history.search === "function") {
-        const queryText = typeof message.query === "string" ? message.query.trim() : "";
-        const since = Date.now() - 10 * 60 * 1000;
-        const onSearchResults = (items) => {
-          if (!Array.isArray(items)) return;
-          for (const item of items) {
-            if (!item || !item.url || !item.url.includes("google.")) continue;
-            if (!queryText) {
-              safeDeleteUrl(item.url);
-              continue;
-            }
-            try {
-              const u = new URL(item.url);
-              const q = (u.searchParams.get("q") || "").trim();
-              if (q && q.toLowerCase() === queryText.toLowerCase()) {
-                safeDeleteUrl(item.url);
-              }
-            } catch (_) {
-              safeDeleteUrl(item.url);
-            }
-          }
-        };
-
-        try {
-          const maybePromise = api.history.search({
-            text: queryText || "google.com/search",
-            startTime: since,
-            maxResults: 50,
-          });
-          if (maybePromise && typeof maybePromise.then === "function") {
-            maybePromise
-              .then((items) => {
-                onSearchResults(items);
-                if (typeof sendResponse === "function") {
-                  sendResponse({ cleaned: true });
-                }
-              })
-              .catch(() => {
-                if (typeof sendResponse === "function") {
-                  sendResponse({ cleaned: false });
-                }
-              });
-            return true;
-          } else {
-            api.history.search(
-              { text: queryText || "google.com/search", startTime: since, maxResults: 50 },
-              (items) => {
-                onSearchResults(items);
-                if (typeof sendResponse === "function") {
-                  sendResponse({ cleaned: true });
-                }
-              }
-            );
-            return true;
-          }
-        } catch (_) {}
-      }
-
-      if (typeof sendResponse === "function") {
-        sendResponse({ cleaned: true });
-      }
+      return { cleaned: true };
     }
-    return false;
+    if (message.action === "close_tab") {
+      await api.tabs.remove(sender.tab.id);
+      await api.storage.session.remove(key);
+      return { closed: true };
+    }
+    return denied();
+  }
+
+  api.runtime.onMessage.addListener((message, sender) => handleMessage(message, sender).catch(denied));
+  api.tabs.onRemoved.addListener(tabId => {
+    api.storage.session.remove(`scan-tab-${tabId}`).catch(() => {});
   });
 })();

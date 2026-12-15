@@ -17,7 +17,9 @@ use crate::engines::build_engine;
 use crate::engines::free::{
     import_browser_saved_html, run_direct_osint_sweep, run_second_stage_email_pivot,
 };
-use crate::listener::{listen_for_companion_results, DEFAULT_COMPANION_PORT};
+use crate::listener::{
+    accept_companion_results, bind_companion_listener, BridgeSession, DEFAULT_COMPANION_PORT,
+};
 use crate::models::{EngineKind, LeakScope, RawSearchResult};
 use crate::report::{export_report, print_terminal_report};
 use crate::ui::{run_ui_server, DEFAULT_UI_PORT};
@@ -380,22 +382,21 @@ async fn main() -> Result<()> {
             let effective_max = max_per_dork.max(pages.clamp(1, 10) * 10);
             let dorks = generate_dorks(&target);
 
-            // Optionally open the targeted Google Dork searches in the currently open browser (normal or Private/Incognito)
+            let session = BridgeSession::new(
+                dorks.iter().take(MAX_BROWSER_DORK_TABS).map(|d| d.query.clone()),
+            );
+            let google_urls = session.google_urls();
+            let companion_listener = if listen {
+                Some(bind_companion_listener(DEFAULT_COMPANION_PORT).await?)
+            } else {
+                None
+            };
             if open_google || incognito {
-                let google_urls: Vec<String> = dorks
-                    .iter()
-                    .take(MAX_BROWSER_DORK_TABS)
-                    .map(|dork| {
-                        let encoded: String =
-                            url::form_urlencoded::byte_serialize(dork.query.as_bytes()).collect();
-                        format!("https://www.google.com/search?q={}&udm=14", encoded)
-                    })
-                    .collect();
-
-                if incognito {
-                    open_urls_in_active_browser(&google_urls, true);
-                } else {
-                    open_urls_in_active_browser(&google_urls, false);
+                open_urls_in_active_browser(&google_urls, incognito);
+            } else if listen {
+                println!("Open these scan links in your companion browser:");
+                for url in &google_urls {
+                    println!("{url}");
                 }
             }
 
@@ -422,19 +423,16 @@ async fn main() -> Result<()> {
 
             let mut all_raw_results: Vec<RawSearchResult> = Vec::new();
 
-            // If `--listen` is passed, start the local Companion Bridge on 127.0.0.1:60067
-            if listen {
-                let expected = if open_google || incognito {
-                    dorks.len().min(MAX_BROWSER_DORK_TABS)
-                } else {
-                    1
-                };
-                if let Ok(mut companion_hits) =
-                    listen_for_companion_results(DEFAULT_COMPANION_PORT, expected, listen_timeout)
-                        .await
-                {
-                    all_raw_results.append(&mut companion_hits);
-                }
+            if let Some(listener) = companion_listener {
+                let mut companion_hits = accept_companion_results(
+                    listener,
+                    DEFAULT_COMPANION_PORT,
+                    google_urls.len(),
+                    listen_timeout,
+                    session,
+                )
+                .await?;
+                all_raw_results.append(&mut companion_hits);
             }
 
             // Import any browser-saved Google Search HTML files (`--import-html`)

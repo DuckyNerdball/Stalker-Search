@@ -88,3 +88,28 @@ You can install the signed addon from Mozilla or load it as a **Temporary Addon*
 
 - **100% Free & Zero Telemetry**: Runs on `127.0.0.1` with zero cookies, analytics, or external servers. Use a **VPN** with **Incognito Search** if you want to hide outbound search requests from your DNS and ISP.
 - **Inspiration**: Inspired in part by **[mxrch/GHunt](https://github.com/mxrch/GHunt)** for local browser companion architecture and email and calendar pivoting.
+
+
+## Development checks
+
+When testing changes from source, load `companion_extension/manifest.json` from
+that same checkout. Older companion builds cannot authenticate to the updated
+local bridge. Scan-tab credentials use the extension's in-memory session storage;
+ordinary Google tabs are not collected or closed. For `scan --listen` without
+`--open-google`, open the scan links printed by the CLI.
+
+Run the local regression checks with:
+
+```sh
+cargo test
+cargo build
+python3 -B -m unittest discover -s tests -v
+node --test tests/companion.test.cjs
+```
+
+The optional `tests/firefox_smoke.py` check requires Firefox, OpenSSL, Selenium,
+and its WebDriver driver. Run it after `cargo build` in a Python environment with
+Selenium available. It uses a temporary browser profile and local HTTPS search
+fixtures; no Google search traffic is forwarded to the internet. It checks
+custom-port pairing, authenticated controls, scan-tab isolation, result delivery,
+and connection expiry. Ports used by the local app and bridge must be available.

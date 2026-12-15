@@ -7,7 +7,7 @@ use crate::engines::free::{run_direct_osint_sweep, run_second_stage_email_pivot}
 use crate::listener::{
     accept_companion_results, bind_companion_listener, get_scan_live_state, is_scan_cancelled,
     mark_scan_finished, read_full_http_request, request_scan_stop, set_scan_live_state,
-    update_companion_heartbeat, wait_until_cancelled, DEFAULT_COMPANION_PORT,
+    update_companion_heartbeat, wait_until_cancelled, BridgeSession, DEFAULT_COMPANION_PORT,
 };
 use crate::models::{AnalyzedFinding, DorkQuery, LeakScope, RawSearchResult, RiskLevel};
 use crate::{launch_desktop_app_window, open_urls_in_active_browser};
@@ -407,9 +407,13 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     );
 
     let _scan_guard = ScanGuard;
+    let session = BridgeSession::new(
+        dorks.iter().take(MAX_BROWSER_DORK_TABS).map(|d| d.query.clone()),
+    );
+    let google_urls = session.google_urls();
     let companion_task = if let Some(listener) = companion_listener {
         Some(tokio::spawn(async move {
-            accept_companion_results(listener, DEFAULT_COMPANION_PORT, expected_tabs, 120)
+            accept_companion_results(listener, DEFAULT_COMPANION_PORT, expected_tabs, 120, session)
                 .await
                 .unwrap_or_default()
         }))
@@ -418,16 +422,6 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     };
 
     if open_google || incognito {
-        let google_urls: Vec<String> = dorks
-            .iter()
-            .take(MAX_BROWSER_DORK_TABS)
-            .map(|dork| {
-                let encoded: String =
-                    url::form_urlencoded::byte_serialize(dork.query.as_bytes()).collect();
-                format!("https://www.google.com/search?q={}&udm=14", encoded)
-            })
-            .collect();
-
         open_urls_in_active_browser(&google_urls, incognito);
     }
 

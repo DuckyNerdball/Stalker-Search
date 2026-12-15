@@ -48,6 +48,7 @@ class UiServerTests(unittest.TestCase):
 
     def test_busy_bridge_does_not_leave_scan_active(self):
         with socket.socket() as blocker:
+            blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             blocker.bind(('127.0.0.1', 60067))
             blocker.listen()
             for _ in range(2):

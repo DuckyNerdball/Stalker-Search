@@ -4,15 +4,56 @@ use anyhow::{Context, Result};
 use console::style;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
 
 pub const DEFAULT_COMPANION_PORT: u16 = 60067;
+
+/// Each launched query gets an unguessable credential carried in the URL fragment.
+/// Fragments are not included in HTTP requests to the search provider.
+#[derive(Clone)]
+pub struct BridgeSession {
+    queries: Arc<Vec<(String, String)>>,
+}
+
+impl BridgeSession {
+    pub fn new(queries: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            queries: Arc::new(
+                queries
+                    .into_iter()
+                    .map(|q| (crate::security::new_token(), q))
+                    .collect(),
+            ),
+        }
+    }
+
+    pub fn google_urls(&self) -> Vec<String> {
+        self.queries
+            .iter()
+            .map(|(token, query)| {
+                let mut url = url::Url::parse("https://www.google.com/search").expect("static URL");
+                url.query_pairs_mut()
+                    .append_pair("q", query)
+                    .append_pair("udm", "14");
+                url.set_fragment(Some(&format!("stalker_token={token}")));
+                url.to_string()
+            })
+            .collect()
+    }
+
+    fn query(&self, token: &str) -> Option<&str> {
+        self.queries
+            .iter()
+            .find(|(key, _)| key == token)
+            .map(|(_, query)| query.as_str())
+    }
+}
 
 static SCAN_CANCELLED: AtomicBool = AtomicBool::new(false);
 static CANCEL_NOTIFY: Lazy<Notify> = Lazy::new(Notify::new);
@@ -121,8 +162,14 @@ pub fn get_scan_live_state() -> CompanionLiveState {
     state
 }
 
-fn apply_heartbeat_expiry(state: &mut CompanionLiveState, heartbeat: Option<Instant>, now: Instant) {
-    if heartbeat.map_or(true, |last| now.saturating_duration_since(last) >= HEARTBEAT_TTL) {
+fn apply_heartbeat_expiry(
+    state: &mut CompanionLiveState,
+    heartbeat: Option<Instant>,
+    now: Instant,
+) {
+    if heartbeat.map_or(true, |last| {
+        now.saturating_duration_since(last) >= HEARTBEAT_TTL
+    }) {
         state.companion_connected = false;
         state.incognito_allowed = None;
     }
@@ -190,7 +237,9 @@ impl FeedTracker {
         if self.completed.contains(&query) || !self.batches.insert((query.clone(), batch_id)) {
             return false;
         }
-        if done { self.completed.insert(query); }
+        if done {
+            self.completed.insert(query);
+        }
         true
     }
 }
@@ -255,6 +304,7 @@ async fn write_plain_response(socket: &mut TcpStream, body: &str) {
 async fn handle_bridge_connection(
     mut socket: TcpStream,
     tx: mpsc::UnboundedSender<BridgeEvent>,
+    session: BridgeSession,
 ) {
     let Some(raw_req) = read_full_http_request(&mut socket).await else {
         return;
@@ -264,10 +314,20 @@ async fn handle_bridge_connection(
     if !crate::security::trusted_request(&raw_req, port)
         || crate::security::header(&raw_req, "X-Stalker-Companion") != Some("1")
     {
-        let _ = socket.write_all(crate::security::FORBIDDEN.as_bytes()).await;
+        let _ = socket
+            .write_all(crate::security::FORBIDDEN.as_bytes())
+            .await;
         return;
     }
 
+    let scan_query =
+        crate::security::header(&raw_req, "X-Stalker-Scan").and_then(|token| session.query(token));
+    let Some(scan_query) = scan_query else {
+        let _ = socket
+            .write_all(crate::security::FORBIDDEN.as_bytes())
+            .await;
+        return;
+    };
 
     // Handle Health Ping (`GET /stalker_ping`)
     if first_line.starts_with("GET /stalker_ping") {
@@ -301,9 +361,17 @@ async fn handle_bridge_connection(
         if let Some(body_idx) = raw_req.find("\r\n\r\n") {
             let json_body = &raw_req[body_idx + 4..];
             if let Ok(payload) = serde_json::from_str::<CompanionFeedPayload>(json_body) {
-                let q_label = payload
+                if payload
                     .query
-                    .unwrap_or_else(|| "Browser Companion Sync".to_string());
+                    .as_deref()
+                    .map_or(false, |query| query != scan_query)
+                {
+                    let _ = socket
+                        .write_all(crate::security::FORBIDDEN.as_bytes())
+                        .await;
+                    return;
+                }
+                let q_label = scan_query.to_string();
                 let batch_id = payload.batch_id.unwrap_or_else(|| json_body.to_string());
                 let count = payload.results.len();
                 let mut parsed_results = Vec::with_capacity(count);
@@ -315,11 +383,8 @@ async fn handle_bridge_connection(
                         continue;
                     }
                     let url_and_cite = format!("{} {}", hit.url, hit.snippet);
-                    let cat = infer_category(
-                        &url_and_cite,
-                        &hit.title,
-                        DorkCategory::GeneralMentions,
-                    );
+                    let cat =
+                        infer_category(&url_and_cite, &hit.title, DorkCategory::GeneralMentions);
                     parsed_results.push(RawSearchResult {
                         title: hit.title,
                         url: hit.url,
@@ -356,18 +421,6 @@ pub async fn bind_companion_listener(port: u16) -> Result<TcpListener> {
         .with_context(|| format!("Failed to bind Companion Listener on http://{}", addr))
 }
 
-/// Starts a localhost HTTP bridge on `127.0.0.1:60067` that receives
-/// live Google Search results and status heartbeats from the user's open browser tabs
-/// via the Stalker Search Companion extension.
-pub async fn listen_for_companion_results(
-    port: u16,
-    expected_batches: usize,
-    timeout_secs: u64,
-) -> Result<Vec<RawSearchResult>> {
-    let listener = bind_companion_listener(port).await?;
-    accept_companion_results(listener, port, expected_batches, timeout_secs).await
-}
-
 /// Runs a fully concurrent accept loop on an already-bound `TcpListener` so 10+ simultaneous
 /// browser tabs never block each other or fail on stale HTTP/1.1 keep-alive connections.
 pub async fn accept_companion_results(
@@ -375,11 +428,14 @@ pub async fn accept_companion_results(
     port: u16,
     expected_batches: usize,
     timeout_secs: u64,
+    session: BridgeSession,
 ) -> Result<Vec<RawSearchResult>> {
     println!(
         "\n{} Companion Bridge listening on {} (timeout: {}s)...",
         style("[*]").cyan().bold(),
-        style(format!("http://127.0.0.1:{}", port)).green().underlined(),
+        style(format!("http://127.0.0.1:{}", port))
+            .green()
+            .underlined(),
         timeout_secs
     );
 
@@ -410,8 +466,9 @@ pub async fn accept_companion_results(
             accept_res = listener.accept() => {
                 if let Ok((socket, _)) = accept_res {
                     let tx_clone = tx.clone();
+                    let session = session.clone();
                     tokio::spawn(async move {
-                        handle_bridge_connection(socket, tx_clone).await;
+                        handle_bridge_connection(socket, tx_clone, session).await;
                     });
                 }
             }
@@ -512,7 +569,14 @@ pub async fn accept_companion_results(
 
     // Drain any already-queued feeds that arrived right before loop exit
     while let Ok(evt) = rx.try_recv() {
-        if let BridgeEvent::Feed { query, batch_id, done, mut results, .. } = evt {
+        if let BridgeEvent::Feed {
+            query,
+            batch_id,
+            done,
+            mut results,
+            ..
+        } = evt
+        {
             if feeds.record(query, batch_id, done) {
                 collected.append(&mut results);
             }
@@ -527,10 +591,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scan_credentials_are_query_scoped_and_not_sent_in_search_parameters() {
+        let session =
+            BridgeSession::new(["Example Person".to_string(), "second query".to_string()]);
+        let urls = session.google_urls();
+        let first = url::Url::parse(&urls[0]).unwrap();
+        assert!(!first.query().unwrap().contains("stalker_token"));
+        let token = first
+            .fragment()
+            .unwrap()
+            .strip_prefix("stalker_token=")
+            .unwrap();
+        assert_eq!(session.query(token), Some("Example Person"));
+        assert!(session.query("unknown").is_none());
+        assert!(BridgeSession::new(["Example Person".to_string()])
+            .query(token)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn bridge_rejects_unregistered_credentials_and_mismatched_queries() {
+        let session = BridgeSession::new(["owned query".to_string()]);
+        let token = session.queries[0].0.clone();
+        for (credential, body) in [
+            ("unknown", r#"{"query":"owned query","results":[]}"#),
+            (token.as_str(), r#"{"query":"other query","results":[]}"#),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let owned_session = session.clone();
+            let server = tokio::spawn(async move {
+                let (socket, _) = listener.accept().await.unwrap();
+                handle_bridge_connection(socket, tx, owned_session).await;
+            });
+            let mut socket = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            socket.write_all(format!("POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nX-Stalker-Scan: {credential}\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"));
+            server.await.unwrap();
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn heartbeat_expires_and_clears_private_permission() {
         let now = Instant::now();
-        let mut state = CompanionLiveState { companion_connected: true, incognito_allowed: Some(true), ..Default::default() };
-        apply_heartbeat_expiry(&mut state, Some(now), now + HEARTBEAT_TTL - Duration::from_millis(1));
+        let mut state = CompanionLiveState {
+            companion_connected: true,
+            incognito_allowed: Some(true),
+            ..Default::default()
+        };
+        apply_heartbeat_expiry(
+            &mut state,
+            Some(now),
+            now + HEARTBEAT_TTL - Duration::from_millis(1),
+        );
         assert!(state.companion_connected);
         apply_heartbeat_expiry(&mut state, Some(now), now + HEARTBEAT_TTL);
         assert!(!state.companion_connected);
@@ -561,8 +678,16 @@ mod tests {
         }));
         started_rx.await.unwrap();
         request_scan_stop();
-        assert!(tokio::time::timeout(Duration::from_millis(200), work).await.unwrap().unwrap().is_none());
-        assert!(cancel_on_stop(async { panic!("work must not start after Stop") }).await.is_none());
+        assert!(tokio::time::timeout(Duration::from_millis(200), work)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_none());
+        assert!(
+            cancel_on_stop(async { panic!("work must not start after Stop") })
+                .await
+                .is_none()
+        );
         SCAN_CANCELLED.store(false, Ordering::SeqCst);
     }
 
@@ -574,18 +699,24 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         let tab_count = 11usize;
 
+        let session = BridgeSession::new((0..tab_count).map(|i| format!("q{i}")));
+        let tokens: Vec<String> = session
+            .queries
+            .iter()
+            .map(|(token, _)| token.clone())
+            .collect();
         let server = tokio::spawn(async move {
-            accept_companion_results(listener, port, tab_count, 15)
+            accept_companion_results(listener, port, tab_count, 15, session)
                 .await
                 .unwrap()
         });
 
         let mut tab_tasks = Vec::new();
-        for idx in 0..tab_count {
+        for (idx, token) in tokens.into_iter().enumerate() {
             tab_tasks.push(tokio::spawn(async move {
                 // 1. Ping
                 let mut s1 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-                s1.write_all(format!("GET /stalker_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\n\r\n").as_bytes())
+                s1.write_all(format!("GET /stalker_ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nX-Stalker-Scan: {token}\r\n\r\n").as_bytes())
                     .await
                     .unwrap();
                 let mut r1 = String::new();
@@ -597,7 +728,7 @@ mod tests {
                 let status_body = r#"{"status":"crawling","message":"Page 1","page":1,"hits":1}"#;
                 let mut s2 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let req2 = format!(
-                    "POST /stalker_status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nContent-Length: {}\r\n\r\n{}",
+                    "POST /stalker_status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nX-Stalker-Scan: {token}\r\nContent-Length: {}\r\n\r\n{}",
                     status_body.len(),
                     status_body
                 );
@@ -613,7 +744,7 @@ mod tests {
                 );
                 let mut s3 = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
                 let req3 = format!(
-                    "POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nContent-Length: {}\r\n\r\n{}",
+                    "POST /stalker_feed HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Stalker-Companion: 1\r\nX-Stalker-Scan: {token}\r\nContent-Length: {}\r\n\r\n{}",
                     feed_body.len(),
                     feed_body
                 );
