@@ -156,6 +156,7 @@
   }
 
   async function sendFeedWithRetry(payload) {
+    payload = { ...payload, batch_id: crypto.randomUUID() };
     let lastReply = { ok: false, status: 0, text: "" };
     for (let attempt = 0; attempt < 3; attempt++) {
       const reply = await sendToBackground({ action: "bridge_feed", payload });

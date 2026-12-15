@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use std::collections::HashSet;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, Notify};
@@ -122,6 +123,8 @@ fn default_true() -> bool {
 #[derive(Debug, Deserialize)]
 struct CompanionFeedPayload {
     #[serde(default)]
+    batch_id: Option<String>,
+    #[serde(default)]
     query: Option<String>,
     #[serde(default)]
     results: Vec<CompanionHit>,
@@ -155,11 +158,29 @@ enum BridgeEvent {
     Ping,
     Status(CompanionStatusPayload),
     Feed {
+        query: String,
+        batch_id: String,
         results: Vec<RawSearchResult>,
         count: usize,
         done: bool,
         diag: Option<String>,
     },
+}
+
+#[derive(Default)]
+struct FeedTracker {
+    batches: HashSet<(String, String)>,
+    completed: HashSet<String>,
+}
+
+impl FeedTracker {
+    fn record(&mut self, query: String, batch_id: String, done: bool) -> bool {
+        if self.completed.contains(&query) || !self.batches.insert((query.clone(), batch_id)) {
+            return false;
+        }
+        if done { self.completed.insert(query); }
+        true
+    }
 }
 
 /// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body) from a TCP stream.
@@ -279,6 +300,7 @@ async fn handle_bridge_connection(
                 let q_label = payload
                     .query
                     .unwrap_or_else(|| "Browser Companion Sync".to_string());
+                let batch_id = payload.batch_id.unwrap_or_else(|| json_body.to_string());
                 let count = payload.results.len();
                 let mut parsed_results = Vec::with_capacity(count);
                 for hit in payload.results {
@@ -304,6 +326,8 @@ async fn handle_bridge_connection(
                     });
                 }
                 let _ = tx.send(BridgeEvent::Feed {
+                    query: q_label,
+                    batch_id,
                     results: parsed_results,
                     count,
                     done: payload.done,
@@ -358,6 +382,7 @@ pub async fn accept_companion_results(
     let (tx, mut rx) = mpsc::unbounded_channel::<BridgeEvent>();
     let mut collected = Vec::new();
     let mut batches_received = 0usize;
+    let mut feeds = FeedTracker::default();
     let mut hard_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
     let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
@@ -434,7 +459,8 @@ pub async fn accept_companion_results(
                             }
                         }
                     }
-                    BridgeEvent::Feed { mut results, count, done, diag } => {
+                    BridgeEvent::Feed { query, batch_id, mut results, count, done, diag } => {
+                        if !feeds.record(query, batch_id, done) { continue; }
                         collected.append(&mut results);
                         if done {
                             batches_received += 1;
@@ -482,8 +508,10 @@ pub async fn accept_companion_results(
 
     // Drain any already-queued feeds that arrived right before loop exit
     while let Ok(evt) = rx.try_recv() {
-        if let BridgeEvent::Feed { mut results, .. } = evt {
-            collected.append(&mut results);
+        if let BridgeEvent::Feed { query, batch_id, done, mut results, .. } = evt {
+            if feeds.record(query, batch_id, done) {
+                collected.append(&mut results);
+            }
         }
     }
 
@@ -503,6 +531,19 @@ mod tests {
         apply_heartbeat_expiry(&mut state, Some(now), now + HEARTBEAT_TTL);
         assert!(!state.companion_connected);
         assert_eq!(state.incognito_allowed, None);
+    }
+
+    #[test]
+    fn retries_and_repeated_completion_do_not_finish_other_queries() {
+        let mut feeds = FeedTracker::default();
+        assert!(feeds.record("first".into(), "page-1".into(), false));
+        assert!(!feeds.record("first".into(), "page-1".into(), false));
+        assert!(feeds.record("first".into(), "page-2".into(), true));
+        assert!(!feeds.record("first".into(), "page-2".into(), true));
+        assert!(!feeds.record("first".into(), "another-completion".into(), true));
+        assert_eq!(feeds.completed.len(), 1);
+        assert!(feeds.record("second".into(), "page-1".into(), true));
+        assert_eq!(feeds.completed.len(), 2);
     }
 
     #[tokio::test]
