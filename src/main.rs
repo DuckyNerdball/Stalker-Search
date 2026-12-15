@@ -226,6 +226,17 @@ enum ConfigAction {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let (result, warnings) = engines::providers::collect(run()).await;
+    if !warnings.is_empty() {
+        eprintln!("Some sources could not be checked. Results may be incomplete.");
+        for warning in warnings {
+            eprintln!("  Warning: {warning}");
+        }
+    }
+    result
+}
+
+async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     let command = cli.command.unwrap_or(Commands::Ui {
@@ -458,10 +469,10 @@ async fn main() -> Result<()> {
                 }
             }
 
-            // Step 1: 18 Direct Keyless Public APIs (including Google News RSS, arXiv, GitHub, Reddit, OpenAlex, ORCID, Crossref, Archive.org, StackOverflow, NPM, Keybase)
+            // Step 1: Direct Public APIs (including Google News RSS, arXiv, GitHub, Reddit, OpenAlex, ORCID, Crossref, Archive.org, StackOverflow, NPM, Keybase)
             let osint_cache_key = format!("osint_json_v4::{}", target.display_label().to_lowercase());
             pb.set_message(
-                "Sweeping 18 Keyless Public APIs (Google News RSS, arXiv, GitHub, GitLab, StackOverflow, NPM, Reddit, OpenAlex, ORCID, Crossref, Archive.org)...",
+                "Sweeping Public APIs (Google News RSS, arXiv, GitHub, GitLab, StackOverflow, NPM, Reddit, OpenAlex, ORCID, Crossref, Archive.org)...",
             );
             if !fresh {
                 if let Some(mut cached) = cache.get(&osint_cache_key) {
@@ -479,7 +490,7 @@ async fn main() -> Result<()> {
             }
             pb.inc(1);
 
-            // Step 2: Run web dork queries across the selected search engine (SearXNG / DuckDuckGo / Brave / Google / Serper)
+            // Step 2: Run background web queries through DuckDuckGo or configured SearXNG.
             let mut skip_remaining_dorks = false;
             for dork in &dorks {
                 if skip_remaining_dorks {

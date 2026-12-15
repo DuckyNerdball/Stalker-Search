@@ -6,7 +6,7 @@ use std::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
-    /// Zero-Key Privacy Mode: 18 Keyless APIs + SearXNG (if configured) + DuckDuckGo + Brave HTML
+    /// Zero-Key Privacy Mode: Public APIs + SearXNG (if configured) + DuckDuckGo
     #[default]
     Free,
     /// Self-hosted or custom SearXNG instance
@@ -18,7 +18,7 @@ impl fmt::Display for EngineKind {
         match self {
             EngineKind::Free => write!(
                 f,
-                "Zero-Key Free Mode (18 Public APIs + DuckDuckGo + Brave + SearXNG)"
+                "Zero-Key Free Mode (Public APIs + DuckDuckGo + SearXNG)"
             ),
             EngineKind::Searxng => write!(f, "SearXNG"),
         }

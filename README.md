@@ -6,8 +6,8 @@ Stalker Search helps you find what is publicly exposed under your name, email, o
 
 Depending on your inputs and search mode, it uses:
 
-- **Web searches:** Targeted Google searches collected through the Firefox companion, plus background searches through DuckDuckGo, Brave Search, and optionally a configured SearXNG instance.
-- **Public APIs and feeds:** GitHub, GitLab, Stack Exchange (Stack Overflow), npm, crates.io, Docker Hub, Reddit, Hacker News (Algolia), Google News RSS, arXiv, OpenAlex, ORCID, Semantic Scholar, Crossref, Internet Archive, Wikipedia, Wikidata, Keybase, public Google Calendar feeds, Gravatar, and keys.openpgp.org.
+- **Web searches:** Targeted Google searches collected through the Firefox companion, plus background searches through DuckDuckGo and optionally a configured SearXNG instance. Reddit coverage uses indexed public pages, not its authenticated API.
+- **22 public APIs and feeds:** GitHub, GitLab, Stack Exchange (Stack Overflow), npm, crates.io, Docker Hub, Hacker News (Algolia), Google News RSS, arXiv, OpenAlex, ORCID, Semantic Scholar, Crossref, Internet Archive, Wikipedia, Wikidata, Keybase, Bluesky, DataCite, public Google Calendar feeds, Gravatar, and keys.openpgp.org.
 
 > **Disclaimer:** For defensive privacy awareness and authorized use only (personal self audits, authorized investigations, penetration testing, or security research). Do not use for harassment, stalking, or unauthorized surveillance.
 
@@ -85,7 +85,7 @@ Use the companion from the same release or source checkout; older builds cannot 
 3. Choose a Search Mode and click **Search Footprint** (use **Stop Search** at any time to halt mid scan and review results collected so far):
    - **Open Google Search (Faster)**: Scans up to 10 Google pages per query, clears scanned URLs from browser history, and closes scan tabs after syncing. Complete any CAPTCHA manually in the tab.
    - **Incognito Search (Private)**: Uses a Private window without saving local browsing history. It does not make searches anonymous. Background API requests still run outside that window. Complete any verification manually in the tab.
-   - **Background APIs Only**: Uses public datasets and background web searches without opening browser tabs or requiring the companion.
+   - **Background APIs Only**: Uses public datasets and background web searches without opening browser tabs or requiring the companion. Provider failures appear as warnings; results may be incomplete.
 
 ---
 
@@ -107,7 +107,7 @@ Run the local regression checks with:
 cargo test
 cargo build
 python3 -B -m unittest discover -s tests -v
-node --test tests/companion.test.cjs
+node --test tests/*.test.cjs
 ```
 
 The optional `tests/firefox_smoke.py` check requires Firefox, OpenSSL, Selenium,

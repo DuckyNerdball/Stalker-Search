@@ -1,22 +1,33 @@
 use crate::dorks::ScanTarget;
+use crate::engines::providers::RequestExt;
+use crate::engines::public_sources::{sweep_bluesky, sweep_datacite};
 use crate::engines::searxng::SearxngSearch;
 use crate::engines::SearchEngine;
-use crate::listener::{cancel_on_stop, is_scan_cancelled};
+use crate::listener::{cancel_on_stop, is_scan_cancelled, wait_until_cancelled};
 use crate::models::{DorkCategory, DorkQuery, LeakScope, RawSearchResult};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
+use futures::{stream::FuturesUnordered, StreamExt};
 use once_cell::sync::Lazy;
 use regex::Regex;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde::Deserialize;
 use std::fs;
+use std::future::Future;
+use std::pin::Pin;
 use std::path::Path;
 use std::time::Duration;
 use url::Url;
 
+static WEB_SEARCH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const BROWSER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const API_UA: &str = "stalker-search/0.1.0 (https://github.com/open-source/stalker-search)";
+const API_UA: &str = concat!(
+    "stalker-search/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/Venky7514/Stalker-Search)"
+);
 
 static XML_ITEM_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)<item>(.*?)</item>").expect("Valid XML item regex"));
@@ -35,7 +46,7 @@ static XML_SUMMARY_RE: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?s)<summary[^>]*>(.*?)</summary>").expect("Valid XML summary regex"));
 
 /// Zero-Key Privacy Search Engine:
-/// Combines SearXNG (if configured) + DuckDuckGo HTML + Brave Search HTML + 18 Keyless Public APIs (including Google News RSS).
+/// Combines SearXNG (if configured) + DuckDuckGo HTML + Public APIs (including Google News RSS).
 pub struct FreeSearchEngine {
     client: Client,
     searxng: Option<SearxngSearch>,
@@ -61,11 +72,11 @@ impl FreeSearchEngine {
             .client
             .post("https://html.duckduckgo.com/html/")
             .form(&[("q", dork.query.as_str())])
-            .send()
+            .send_checked()
             .await?;
 
         let status = resp.status();
-        let html = resp.text().await.unwrap_or_default();
+        let html = resp.text().await?;
 
         if status == reqwest::StatusCode::ACCEPTED
             || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -73,6 +84,7 @@ impl FreeSearchEngine {
             || html.contains("anomaly-modal")
             || html.contains("Unfortunately, bots use DuckDuckGo too")
         {
+            crate::engines::providers::verification_required("html.duckduckgo.com");
             bail!("HUMAN_VERIFICATION_REQUIRED (HTTP {})", status.as_u16());
         }
 
@@ -136,129 +148,7 @@ impl FreeSearchEngine {
         Ok(results)
     }
 
-    /// Secondary zero-key SERP via Brave Search HTML (`https://search.brave.com/search?q=...`).
-    /// Also extracts Brave FAQ / Data Broker (ZoomInfo/RocketReach) contact cards.
-    async fn search_brave_html(
-        &self,
-        dork: &DorkQuery,
-        max_results: usize,
-    ) -> Result<Vec<RawSearchResult>> {
-        let resp = self
-            .client
-            .get("https://search.brave.com/search")
-            .query(&[("q", dork.query.as_str())])
-            .send()
-            .await?;
 
-        if !resp.status().is_success() {
-            return Ok(Vec::new());
-        }
-
-        let html = resp.text().await.unwrap_or_default();
-        let document = Html::parse_document(&html);
-
-        let web_sel = Selector::parse("div.snippet[data-type=\"web\"]").unwrap();
-        let link_sel = Selector::parse("a.l1, div.result-content a[href^=\"http\"]").unwrap();
-        let title_sel = Selector::parse("div.title, div.search-snippet-title").unwrap();
-        let snippet_sel =
-            Selector::parse("div.generic-snippet div.content, div.snippet-description").unwrap();
-
-        let mut results = Vec::new();
-        for node in document.select(&web_sel) {
-            if results.len() >= max_results {
-                break;
-            }
-            let Some(link_el) = node.select(&link_sel).next() else {
-                continue;
-            };
-            let Some(raw_href) = link_el.value().attr("href") else {
-                continue;
-            };
-            if !raw_href.starts_with("http://") && !raw_href.starts_with("https://") {
-                continue;
-            }
-            if raw_href.contains("search.brave.com") {
-                continue;
-            }
-
-            let title = node
-                .select(&title_sel)
-                .next()
-                .map(|el| el.text().collect::<Vec<_>>().join(" ").trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| {
-                    link_el
-                        .text()
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                        .trim()
-                        .to_string()
-                });
-
-            let snippet = node
-                .select(&snippet_sel)
-                .next()
-                .map(|el| el.text().collect::<Vec<_>>().join(" ").trim().to_string())
-                .unwrap_or_default();
-
-            let cat = infer_category(raw_href, &title, dork.category);
-
-            results.push(RawSearchResult {
-                title: if title.is_empty() {
-                    raw_href.to_string()
-                } else {
-                    title
-                },
-                url: raw_href.to_string(),
-                snippet,
-                category: cat,
-                dork_used: dork.query.clone(),
-                engine: "Brave SERP".to_string(),
-            });
-        }
-
-        let faq_sel = Selector::parse("div.faq-item").unwrap();
-        let faq_q_sel = Selector::parse("summary div.title").unwrap();
-        let faq_a_sel = Selector::parse("div.content").unwrap();
-        let faq_link_sel = Selector::parse("a[href^=\"http\"]").unwrap();
-
-        for faq in document.select(&faq_sel) {
-            let Some(link_el) = faq.select(&faq_link_sel).next() else {
-                continue;
-            };
-            let Some(href) = link_el.value().attr("href") else {
-                continue;
-            };
-            let question = faq
-                .select(&faq_q_sel)
-                .next()
-                .map(|el| el.text().collect::<Vec<_>>().join(" ").trim().to_string())
-                .unwrap_or_default();
-            let answer = faq
-                .select(&faq_a_sel)
-                .next()
-                .map(|el| el.text().collect::<Vec<_>>().join(" ").trim().to_string())
-                .unwrap_or_default();
-
-            if !answer.is_empty() {
-                let cat = infer_category(href, &question, DorkCategory::ContactAndPii);
-                results.push(RawSearchResult {
-                    title: if question.is_empty() {
-                        href.to_string()
-                    } else {
-                        question
-                    },
-                    url: href.to_string(),
-                    snippet: answer,
-                    category: cat,
-                    dork_used: dork.query.clone(),
-                    engine: "Brave SERP FAQ".to_string(),
-                });
-            }
-        }
-
-        Ok(results)
-    }
 }
 
 /// Automatically classifies a result into the most specific category based on its URL/title.
@@ -314,13 +204,15 @@ pub fn infer_category(url: &str, title: &str, fallback: DorkCategory) -> DorkCat
 impl SearchEngine for FreeSearchEngine {
     fn name(&self) -> &'static str {
         if self.searxng.is_some() {
-            "Zero-Key Multi-Engine (SearXNG + DuckDuckGo + Brave + 17 Keyless APIs)"
+            "Zero-Key Multi-Engine (SearXNG + DuckDuckGo + Public APIs)"
         } else {
-            "Zero-Key Free Engine (DuckDuckGo + Brave + Google News RSS + 17 Keyless APIs)"
+            "Zero-Key Free Engine (DuckDuckGo + Google News RSS + Public APIs)"
         }
     }
 
     async fn search(&self, dork: &DorkQuery, max_results: usize) -> Result<Vec<RawSearchResult>> {
+        // Name, email, and general searches share the same public search endpoints.
+        let _request_guard = WEB_SEARCH_LOCK.lock().await;
         if is_scan_cancelled() {
             return Ok(Vec::new());
         }
@@ -349,17 +241,9 @@ impl SearchEngine for FreeSearchEngine {
         match self.search_ddg_html(dork, max_results).await {
             Ok(mut ddg_hits) => {
                 combined_hits.append(&mut ddg_hits);
-                if combined_hits.is_empty() {
-                    if let Ok(mut brave_hits) = self.search_brave_html(dork, max_results).await {
-                        combined_hits.append(&mut brave_hits);
-                    }
-                }
                 Ok(combined_hits)
             }
             Err(ddg_err) => {
-                if let Ok(mut brave_hits) = self.search_brave_html(dork, max_results).await {
-                    combined_hits.append(&mut brave_hits);
-                }
                 if !combined_hits.is_empty() {
                     return Ok(combined_hits);
                 }
@@ -442,87 +326,64 @@ pub fn import_browser_saved_html(path: &Path) -> Result<Vec<RawSearchResult>> {
 }
 
 // ============================================================================
-// 18 Direct Zero-Key Public APIs (Including Official Google News RSS & arXiv)
+// Direct Public APIs (Including Official Google News RSS & arXiv)
 // ============================================================================
 
-/// Concurrently queries 18 official keyless public APIs (plus Email & Phone OSINT sweeps).
+type ProviderJob<'a> = Pin<Box<dyn Future<Output = Vec<RawSearchResult>> + Send + 'a>>;
+
+async fn collect_provider_results(
+    mut pending: FuturesUnordered<ProviderJob<'_>>,
+    stop: impl Future<Output = ()>,
+) -> Vec<RawSearchResult> {
+    let mut results = Vec::new();
+    tokio::pin!(stop);
+    while !pending.is_empty() {
+        tokio::select! {
+            biased;
+            completed = pending.next() => {
+                if let Some(mut hits) = completed { results.append(&mut hits); }
+            }
+            _ = &mut stop => break,
+        }
+    }
+    results
+}
+
+/// Collect each provider as it finishes, retaining completed results on Stop.
 pub async fn run_direct_osint_sweep(target: &ScanTarget) -> Vec<RawSearchResult> {
+    if is_scan_cancelled() {
+        return Vec::new();
+    }
     let client = Client::builder()
         .timeout(Duration::from_secs(12))
         .user_agent(API_UA)
         .build()
         .unwrap_or_default();
-
-    let mut all = Vec::new();
-
-    // Always run Email & Phone direct OSINT sweeps if `--email` or `--phone` is provided
-    let (email_phone_hits, keybase_pgp_hits) = tokio::join!(
-        sweep_emails_and_phones(&client, target),
-        sweep_keybase_and_pgp(&client, target),
-    );
-    all.extend(email_phone_hits);
-    all.extend(keybase_pgp_hits);
-
-    // If a name (or alias) is provided, run the 16 name-based keyless APIs concurrently
+    let pending: FuturesUnordered<ProviderJob<'_>> = FuturesUnordered::new();
+    pending.push(Box::pin(sweep_emails_and_phones(&client, target)));
+    pending.push(Box::pin(sweep_keybase_and_pgp(&client, target)));
+    pending.push(Box::pin(sweep_bluesky(&client, target)));
+    pending.push(Box::pin(sweep_datacite(&client, target)));
     if !target.full_name.trim().is_empty() || !target.aliases.is_empty() {
-        let (
-            google_news_hits,
-            arxiv_hits,
-            reddit_hits,
-            github_hits,
-            gitlab_hits,
-            stack_hits,
-            npm_hits,
-            crates_hits,
-            docker_hits,
-            hn_hits,
-            openalex_hits,
-            orcid_hits,
-            semantic_hits,
-            crossref_hits,
-            archive_hits,
-            wiki_hits,
-            wikidata_hits,
-        ) = tokio::join!(
-            sweep_google_news_rss(&client, target),
-            sweep_arxiv(&client, target),
-            sweep_reddit(&client, target),
-            sweep_github(&client, target),
-            sweep_gitlab(&client, target),
-            sweep_stackexchange(&client, target),
-            sweep_npm(&client, target),
-            sweep_crates_io(&client, target),
-            sweep_dockerhub(&client, target),
-            sweep_hackernews(&client, target),
-            sweep_openalex(&client, target),
-            sweep_orcid(&client, target),
-            sweep_semantic_scholar(&client, target),
-            sweep_crossref(&client, target),
-            sweep_archive_org(&client, target),
-            sweep_wikipedia(&client, target),
-            sweep_wikidata(&client, target),
-        );
-
-        all.extend(google_news_hits);
-        all.extend(arxiv_hits);
-        all.extend(reddit_hits);
-        all.extend(github_hits);
-        all.extend(gitlab_hits);
-        all.extend(stack_hits);
-        all.extend(npm_hits);
-        all.extend(crates_hits);
-        all.extend(docker_hits);
-        all.extend(hn_hits);
-        all.extend(openalex_hits);
-        all.extend(orcid_hits);
-        all.extend(semantic_hits);
-        all.extend(crossref_hits);
-        all.extend(archive_hits);
-        all.extend(wiki_hits);
-        all.extend(wikidata_hits);
+        pending.push(Box::pin(sweep_google_news_rss(&client, target)));
+        pending.push(Box::pin(sweep_arxiv(&client, target)));
+        pending.push(Box::pin(sweep_reddit(&client, target)));
+        pending.push(Box::pin(sweep_github(&client, target)));
+        pending.push(Box::pin(sweep_gitlab(&client, target)));
+        pending.push(Box::pin(sweep_stackexchange(&client, target)));
+        pending.push(Box::pin(sweep_npm(&client, target)));
+        pending.push(Box::pin(sweep_crates_io(&client, target)));
+        pending.push(Box::pin(sweep_dockerhub(&client, target)));
+        pending.push(Box::pin(sweep_hackernews(&client, target)));
+        pending.push(Box::pin(sweep_openalex(&client, target)));
+        pending.push(Box::pin(sweep_orcid(&client, target)));
+        pending.push(Box::pin(sweep_semantic_scholar(&client, target)));
+        pending.push(Box::pin(sweep_crossref(&client, target)));
+        pending.push(Box::pin(sweep_archive_org(&client, target)));
+        pending.push(Box::pin(sweep_wikipedia(&client, target)));
+        pending.push(Box::pin(sweep_wikidata(&client, target)));
     }
-
-    all
+    collect_provider_results(pending, wait_until_cancelled()).await
 }
 
 // --- 0. Dedicated Email & Phone OSINT Sweep (GitHub Commit Author-Email Pivot, NPM, Reddit, HN, Archive.org) ---
@@ -558,7 +419,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://api.github.com/search/users")
             .query(&[("q", user_email_q.as_str()), ("per_page", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<GithubUsersResp>().await {
@@ -584,7 +445,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
             .get("https://api.github.com/search/commits")
             .header("Accept", "application/vnd.github.cloak-preview+json")
             .query(&[("q", commit_email_q.as_str()), ("per_page", "10")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<GithubCommitsWithAuthorResp>().await {
@@ -654,7 +515,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://api.github.com/search/issues")
             .query(&[("q", quoted_email.as_str()), ("per_page", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<GithubIssuesResp>().await {
@@ -681,7 +542,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://registry.npmjs.org/-/v1/search")
             .query(&[("text", email), ("size", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<NpmSearchResp>().await {
@@ -734,44 +595,8 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
             }
         }
 
-        // 1e. Reddit, HackerNews & Internet Archive sweeps for exact email
-        if let Ok(resp) = client
-            .get("https://www.reddit.com/search.json")
-            .query(&[("q", quoted_email.as_str()), ("limit", "5")])
-            .send()
-            .await
-        {
-            if let Ok(listing) = resp.json::<RedditListing>().await {
-                if let Some(data) = listing.data {
-                    for child in data.children {
-                        let Some(post) = child.data else { continue };
-                        let Some(permalink) = post.permalink else {
-                            continue;
-                        };
-                        results.push(RawSearchResult {
-                            title: format!(
-                                "[Reddit Post Exposing Email {}] {}",
-                                email,
-                                post.title.unwrap_or_default()
-                            ),
-                            url: format!("https://www.reddit.com{}", permalink),
-                            snippet: format!(
-                                "Email {} mentioned on Reddit: {}",
-                                email,
-                                post.selftext
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(200)
-                                    .collect::<String>()
-                            ),
-                            category: DorkCategory::ContactAndPii,
-                            dork_used: format!("Reddit Email API: {}", email),
-                            engine: "Reddit Public JSON".to_string(),
-                        });
-                    }
-                }
-            }
-        }
+        // Indexed Reddit pages; the direct Reddit API requires approved OAuth access.
+        results.extend(search_indexed_reddit(&quoted_email, 5, DorkCategory::ContactAndPii).await);
 
         if let Ok(resp) = client
             .get("https://hn.algolia.com/api/v1/search")
@@ -780,7 +605,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
                 ("hitsPerPage", "5"),
                 ("advancedSyntax", "true"),
             ])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<HnSearchResp>().await {
@@ -810,7 +635,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://archive.org/advancedsearch.php")
             .query(&[("q", quoted_email.as_str()), ("output", "json"), ("rows", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<ArchiveResp>().await {
@@ -838,7 +663,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get(&repos_url)
             .query(&[("per_page", "10"), ("sort", "updated")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(repos) = resp.json::<Vec<GithubRepoItem>>().await {
@@ -873,7 +698,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://api.github.com/search/issues")
             .query(&[("q", quoted_phone.as_str()), ("per_page", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<GithubIssuesResp>().await {
@@ -896,44 +721,8 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
             }
         }
 
-        // Reddit posts mentioning the phone number
-        if let Ok(resp) = client
-            .get("https://www.reddit.com/search.json")
-            .query(&[("q", quoted_phone.as_str()), ("limit", "5")])
-            .send()
-            .await
-        {
-            if let Ok(listing) = resp.json::<RedditListing>().await {
-                if let Some(data) = listing.data {
-                    for child in data.children {
-                        let Some(post) = child.data else { continue };
-                        let Some(permalink) = post.permalink else {
-                            continue;
-                        };
-                        results.push(RawSearchResult {
-                            title: format!(
-                                "[Reddit Post Exposing Phone {}] {}",
-                                phone,
-                                post.title.unwrap_or_default()
-                            ),
-                            url: format!("https://www.reddit.com{}", permalink),
-                            snippet: format!(
-                                "Phone {} mentioned on Reddit: {}",
-                                phone,
-                                post.selftext
-                                    .unwrap_or_default()
-                                    .chars()
-                                    .take(200)
-                                    .collect::<String>()
-                            ),
-                            category: DorkCategory::ContactAndPii,
-                            dork_used: format!("Reddit Phone API: {}", phone),
-                            engine: "Reddit Public JSON".to_string(),
-                        });
-                    }
-                }
-            }
-        }
+        // Search snippets are leads, not proof that this phone belongs to a user.
+        results.extend(search_indexed_reddit(&quoted_phone, 5, DorkCategory::ContactAndPii).await);
 
         // HackerNews Algolia posts/comments mentioning the phone number
         if let Ok(resp) = client
@@ -943,7 +732,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
                 ("hitsPerPage", "5"),
                 ("advancedSyntax", "true"),
             ])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<HnSearchResp>().await {
@@ -974,7 +763,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         if let Ok(resp) = client
             .get("https://archive.org/advancedsearch.php")
             .query(&[("q", quoted_phone.as_str()), ("output", "json"), ("rows", "5")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<ArchiveResp>().await {
@@ -1008,7 +797,7 @@ async fn sweep_google_news_rss(client: &Client, target: &ScanTarget) -> Vec<RawS
     let Ok(resp) = client
         .get("https://news.google.com/rss/search")
         .query(&[("q", query.as_str())])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1062,7 +851,7 @@ async fn sweep_arxiv(client: &Client, target: &ScanTarget) -> Vec<RawSearchResul
     let Ok(resp) = client
         .get("http://export.arxiv.org/api/query")
         .query(&[("search_query", query.as_str()), ("max_results", "4")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1107,84 +896,61 @@ async fn sweep_arxiv(client: &Client, target: &ScanTarget) -> Vec<RawSearchResul
     results
 }
 
-// --- 1. Reddit Public JSON Search (`reddit.com/search.json`) ---
+// --- 1. Indexed public Reddit pages (no direct Reddit API access) ---
 
-#[derive(Deserialize)]
-struct RedditListing {
-    data: Option<RedditListingData>,
+async fn sweep_reddit(_client: &Client, target: &ScanTarget) -> Vec<RawSearchResult> {
+    search_indexed_reddit(
+        &target.strict_name_clause(),
+        8,
+        DorkCategory::SocialProfiles,
+    )
+    .await
 }
 
-#[derive(Deserialize)]
-struct RedditListingData {
-    #[serde(default)]
-    children: Vec<RedditChild>,
+fn reddit_only_results(hits: Vec<RawSearchResult>) -> Vec<RawSearchResult> {
+    hits.into_iter()
+        .filter_map(|mut hit| {
+            let url = Url::parse(&hit.url).ok()?;
+            let host = url.host_str()?;
+            if !matches!(url.scheme(), "http" | "https")
+                || !(host == "reddit.com" || host.ends_with(".reddit.com"))
+            {
+                return None;
+            }
+            // Preserve the provider's title/snippet; do not inject the searched identity.
+            hit.engine = format!("Reddit indexed search ({})", hit.engine);
+            Some(hit)
+        })
+        .collect()
 }
 
-#[derive(Deserialize)]
-struct RedditChild {
-    data: Option<RedditPost>,
-}
-
-#[derive(Deserialize)]
-struct RedditPost {
-    title: Option<String>,
-    permalink: Option<String>,
-    selftext: Option<String>,
-    subreddit_name_prefixed: Option<String>,
-    author: Option<String>,
-}
-
-async fn sweep_reddit(client: &Client, target: &ScanTarget) -> Vec<RawSearchResult> {
-    let mut results = Vec::new();
-    let query = target.strict_name_clause();
-
-    let Ok(resp) = client
-        .get("https://www.reddit.com/search.json")
-        .query(&[("q", query.as_str()), ("limit", "8"), ("sort", "relevance")])
-        .send()
-        .await
-    else {
-        return results;
+async fn search_indexed_reddit(
+    query: &str,
+    limit: usize,
+    category: DorkCategory,
+) -> Vec<RawSearchResult> {
+    if query.trim().is_empty() || is_scan_cancelled() {
+        return Vec::new();
+    }
+    let dork = DorkQuery {
+        query: format!("site:reddit.com {}", query),
+        category,
+        description: "Indexed public Reddit pages".into(),
     };
-
-    let Ok(listing) = resp.json::<RedditListing>().await else {
-        return results;
+    let cfg = crate::config::AppConfig::load().unwrap_or_default();
+    let Ok(engine) = crate::engines::build_engine(cfg.default_engine, &cfg, None) else {
+        return Vec::new();
     };
-
-    if let Some(data) = listing.data {
-        for child in data.children {
-            let Some(post) = child.data else { continue };
-            let Some(permalink) = post.permalink else {
-                continue;
-            };
-            let url = format!("https://www.reddit.com{}", permalink);
-            let sub = post.subreddit_name_prefixed.unwrap_or_default();
-            let author = post.author.unwrap_or_default();
-            let title = format!(
-                "[Reddit {}] {} (by u/{})",
-                sub,
-                post.title.unwrap_or_default(),
-                author
+    match engine.search(&dork, limit).await {
+        Ok(hits) => reddit_only_results(hits),
+        Err(_) => {
+            crate::engines::providers::source_failed(
+                "www.reddit.com",
+                "indexed search unavailable; Reddit was not checked",
             );
-            let snippet: String = post
-                .selftext
-                .unwrap_or_default()
-                .chars()
-                .take(240)
-                .collect();
-
-            results.push(RawSearchResult {
-                title,
-                url,
-                snippet,
-                category: DorkCategory::SocialProfiles,
-                dork_used: format!("Reddit JSON API: {}", query),
-                engine: "Reddit Public JSON".to_string(),
-            });
+            Vec::new()
         }
     }
-
-    results
 }
 
 // --- 2. GitHub Public Search API (Users + Automatic User-Pivot to Repos, Issues/PRs & Commit Emails!) ---
@@ -1273,7 +1039,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
     if let Ok(resp) = client
         .get("https://api.github.com/search/users")
         .query(&[("q", unquoted_tokens.as_str()), ("per_page", "5")])
-        .send()
+        .send_checked()
         .await
     {
         if let Ok(parsed) = resp.json::<GithubUsersResp>().await {
@@ -1283,7 +1049,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
                 let mut profile_name = target.full_name.clone();
                 let mut extra_info = String::new();
 
-                if let Ok(d_resp) = client.get(&detail_url).send().await {
+                if let Ok(d_resp) = client.get(&detail_url).send_checked().await {
                     if let Ok(detail) = d_resp.json::<GithubUserDetail>().await {
                         let candidate_name = detail.name.clone().unwrap_or_default();
                         if !crate::analyzer::matches_full_name_strict(
@@ -1332,7 +1098,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
         if let Ok(resp) = client
             .get(&repos_url)
             .query(&[("per_page", "10"), ("sort", "updated")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(repos) = resp.json::<Vec<GithubRepoItem>>().await {
@@ -1362,7 +1128,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
             .get("https://api.github.com/search/commits")
             .header("Accept", "application/vnd.github.cloak-preview+json")
             .query(&[("q", author_q.as_str()), ("per_page", "10")])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<GithubCommitsResp>().await {
@@ -1423,7 +1189,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
     if let Ok(resp) = client
         .get("https://api.github.com/search/issues")
         .query(&[("q", exact_name_quoted.as_str()), ("per_page", "5")])
-        .send()
+        .send_checked()
         .await
     {
         if let Ok(parsed) = resp.json::<GithubIssuesResp>().await {
@@ -1451,7 +1217,7 @@ async fn sweep_github(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
         .get("https://api.github.com/search/commits")
         .header("Accept", "application/vnd.github.cloak-preview+json")
         .query(&[("q", exact_name_quoted.as_str()), ("per_page", "5")])
-        .send()
+        .send_checked()
         .await
     {
         if let Ok(parsed) = resp.json::<GithubCommitsResp>().await {
@@ -1497,7 +1263,7 @@ async fn sweep_gitlab(client: &Client, target: &ScanTarget) -> Vec<RawSearchResu
     let Ok(resp) = client
         .get("https://gitlab.com/api/v4/projects")
         .query(&[("search", target.full_name.trim()), ("per_page", "5")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1554,7 +1320,7 @@ async fn sweep_stackexchange(client: &Client, target: &ScanTarget) -> Vec<RawSea
                 ("site", "stackoverflow"),
                 ("pagesize", "5"),
             ])
-            .send()
+            .send_checked()
             .await
         else {
             continue;
@@ -1633,7 +1399,7 @@ async fn sweep_npm(client: &Client, target: &ScanTarget) -> Vec<RawSearchResult>
     let Ok(resp) = client
         .get("https://registry.npmjs.org/-/v1/search")
         .query(&[("text", target.full_name.trim()), ("size", "5")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1733,7 +1499,7 @@ async fn sweep_crates_io(client: &Client, target: &ScanTarget) -> Vec<RawSearchR
     let Ok(resp) = client
         .get("https://crates.io/api/v1/crates")
         .query(&[("q", target.full_name.trim()), ("per_page", "5")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1780,7 +1546,7 @@ async fn sweep_dockerhub(client: &Client, target: &ScanTarget) -> Vec<RawSearchR
         let Ok(resp) = client
             .get("https://hub.docker.com/v2/search/repositories/")
             .query(&[("query", handle.as_str()), ("page_size", "4")])
-            .send()
+            .send_checked()
             .await
         else {
             continue;
@@ -1841,7 +1607,7 @@ async fn sweep_hackernews(client: &Client, target: &ScanTarget) -> Vec<RawSearch
             ("hitsPerPage", "5"),
             ("advancedSyntax", "true"),
         ])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1899,7 +1665,7 @@ struct OpenAlexAuthor {
     display_name: Option<String>,
     works_count: Option<u64>,
     #[serde(default)]
-    last_known_institutions: Vec<OpenAlexInst>,
+    last_known_institutions: Option<Vec<OpenAlexInst>>,
 }
 
 #[derive(Deserialize)]
@@ -1913,7 +1679,7 @@ async fn sweep_openalex(client: &Client, target: &ScanTarget) -> Vec<RawSearchRe
     let Ok(resp) = client
         .get("https://api.openalex.org/authors")
         .query(&[("search", target.full_name.trim()), ("per-page", "5")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -1933,6 +1699,7 @@ async fn sweep_openalex(client: &Client, target: &ScanTarget) -> Vec<RawSearchRe
         let insts: Vec<String> = a
             .last_known_institutions
             .into_iter()
+            .flatten()
             .filter_map(|i| {
                 Some(format!(
                     "{} ({})",
@@ -1986,24 +1753,12 @@ struct OrcidRecord {
 
 async fn sweep_orcid(client: &Client, target: &ScanTarget) -> Vec<RawSearchResult> {
     let mut results = Vec::new();
-    let tokens = target.name_tokens();
-    if tokens.len() < 2 {
-        return results;
-    }
-
-    let first = &tokens[0];
-    let last = &tokens[tokens.len() - 1];
-    let queries = vec![
-        format!("given-names:{} AND family-name:{}", first, last),
-        format!("given-names:{} AND family-name:{}", last, first),
-    ];
-
-    for q in queries {
+    for q in orcid_queries(&target.full_name) {
         let Ok(resp) = client
             .get("https://pub.orcid.org/v3.0/expanded-search/")
             .header("Accept", "application/json")
             .query(&[("q", q.as_str()), ("rows", "4")])
-            .send()
+            .send_checked()
             .await
         else {
             continue;
@@ -2040,6 +1795,21 @@ async fn sweep_orcid(client: &Client, target: &ScanTarget) -> Vec<RawSearchResul
     results
 }
 
+fn orcid_queries(name: &str) -> Vec<String> {
+    // Keep punctuation inside names; handle generation deliberately removes it.
+    let tokens: Vec<_> = name.split_whitespace().collect();
+    if tokens.len() < 2 {
+        return Vec::new();
+    }
+    let quote = |value: &str| format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\""));
+    let first = quote(tokens[0]);
+    let last = quote(tokens[tokens.len() - 1]);
+    vec![
+        format!("given-names:{} AND family-name:{}", first, last),
+        format!("given-names:{} AND family-name:{}", last, first),
+    ]
+}
+
 // --- 11. Semantic Scholar Academic Graph API (`api.semanticscholar.org/graph/v1/author/search`) ---
 
 #[derive(Deserialize)]
@@ -2067,7 +1837,7 @@ async fn sweep_semantic_scholar(client: &Client, target: &ScanTarget) -> Vec<Raw
             ("fields", "name,url,affiliations,paperCount"),
             ("limit", "4"),
         ])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -2144,7 +1914,7 @@ async fn sweep_crossref(client: &Client, target: &ScanTarget) -> Vec<RawSearchRe
             ("select", "DOI,title,author,URL"),
             ("rows", "5"),
         ])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -2225,7 +1995,7 @@ async fn sweep_archive_org(client: &Client, target: &ScanTarget) -> Vec<RawSearc
     let Ok(resp) = client
         .get("https://archive.org/advancedsearch.php")
         .query(&[("q", query.as_str()), ("output", "json"), ("rows", "5")])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -2297,7 +2067,7 @@ async fn sweep_wikipedia(client: &Client, target: &ScanTarget) -> Vec<RawSearchR
             ("srlimit", "3"),
             ("format", "json"),
         ])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -2355,7 +2125,7 @@ async fn sweep_wikidata(client: &Client, target: &ScanTarget) -> Vec<RawSearchRe
             ("limit", "4"),
             ("format", "json"),
         ])
-        .send()
+        .send_checked()
         .await
     else {
         return results;
@@ -2422,7 +2192,7 @@ async fn sweep_keybase_and_pgp(client: &Client, target: &ScanTarget) -> Vec<RawS
         if let Ok(resp) = client
             .get("https://keybase.io/_/api/1.0/user/lookup.json")
             .query(&[("usernames", joined.as_str())])
-            .send()
+            .send_checked()
             .await
         {
             if let Ok(parsed) = resp.json::<KeybaseLookupResp>().await {
@@ -2583,7 +2353,7 @@ async fn check_public_google_calendar(
         "https://calendar.google.com/calendar/ical/{}/public/basic.ics",
         urlencoding_simple(email)
     );
-    let resp = client.get(&ical_url).send().await.ok()?;
+    let resp = client.get(&ical_url).send_optional().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2664,7 +2434,7 @@ async fn check_gravatar_profile(
 ) -> Option<RawSearchResult> {
     let hash = md5_hex(email.trim().to_lowercase().as_bytes());
     let url = format!("https://en.gravatar.com/{}.json", hash);
-    let resp = client.get(&url).send().await.ok()?;
+    let resp = client.get(&url).send_optional().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2701,7 +2471,7 @@ async fn check_openpgp_key(
         "https://keys.openpgp.org/vks/v1/by-email/{}",
         urlencoding_simple(email)
     );
-    let resp = client.get(&endpoint).send().await.ok()?;
+    let resp = client.get(&endpoint).send_optional().await.ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -2792,4 +2562,124 @@ fn md5_hex(input: &[u8]) -> String {
 
 fn urlencoding_simple(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn openalex_keeps_authors_with_null_or_missing_institutions() {
+        let parsed: OpenAlexAuthorsResp = serde_json::from_str(r#"{"results":[
+            {"id":"https://openalex.org/A1","last_known_institutions":null},
+            {"id":"https://openalex.org/A2"},
+            {"id":"https://openalex.org/A3","last_known_institutions":[]},
+            {"id":"https://openalex.org/A4","last_known_institutions":[{"display_name":"Example University","country_code":"GB"}]}
+        ]}"#).unwrap();
+        assert_eq!(parsed.results.len(), 4);
+        assert!(parsed.results[0].last_known_institutions.is_none());
+        assert!(parsed.results[1].last_known_institutions.is_none());
+        assert_eq!(
+            parsed.results[3].last_known_institutions.as_ref().unwrap()[0]
+                .display_name
+                .as_deref(),
+            Some("Example University")
+        );
+    }
+
+    #[test]
+    fn gravatar_email_hash_matches_standard_md5_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"myemailaddress@example.com"),
+            "0bc83cb571cd1c50ba6f3e8a78ef1346"
+        );
+    }
+
+    #[test]
+    fn indexed_reddit_results_reject_lookalike_hosts_and_preserve_evidence() {
+        let hit = |url: &str| RawSearchResult {
+            title: "Original search title".into(),
+            url: url.into(),
+            snippet: "Original public snippet".into(),
+            category: DorkCategory::ContactAndPii,
+            dork_used: "site:reddit.com fixture@example.invalid".into(),
+            engine: "DuckDuckGo SERP".into(),
+        };
+        let results = reddit_only_results(vec![
+            hit("https://www.reddit.com/r/example/comments/123"),
+            hit("https://old.reddit.com/r/example/comments/456"),
+            hit("https://reddit.com.evil.example/profile"),
+            hit("https://notreddit.com/profile"),
+            hit("https://reddit.com@evil.example/profile"),
+            hit("javascript:alert(1)"),
+        ]);
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0].title, "Original search title");
+        assert_eq!(results[0].snippet, "Original public snippet");
+        assert!(!results[0].snippet.contains("fixture@example.invalid"));
+        assert_eq!(results[0].engine, "Reddit indexed search (DuckDuckGo SERP)");
+    }
+
+    #[tokio::test]
+    async fn stopping_provider_batch_keeps_finished_results_and_drops_pending_work() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct PendingGuard(Arc<AtomicBool>);
+        impl Drop for PendingGuard {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = PendingGuard(dropped.clone());
+        let jobs: FuturesUnordered<ProviderJob<'_>> = FuturesUnordered::new();
+        jobs.push(Box::pin(async {
+            vec![RawSearchResult {
+                title: "Completed provider result".into(),
+                url: "https://example.test/profile".into(),
+                snippet: String::new(),
+                category: DorkCategory::SocialProfiles,
+                dork_used: "Fixture".into(),
+                engine: "Fixture provider".into(),
+            }]
+        }));
+        jobs.push(Box::pin(async move {
+            let _guard = guard;
+            std::future::pending::<Vec<RawSearchResult>>().await
+        }));
+        let hits = collect_provider_results(jobs, async { tokio::task::yield_now().await }).await;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Completed provider result");
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(
+            collect_provider_results(FuturesUnordered::new(), std::future::pending())
+                .await
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn orcid_preserves_name_punctuation_and_quotes_query_values() {
+        assert_eq!(
+            orcid_queries("Tim Berners-Lee")[0],
+            "given-names:\"Tim\" AND family-name:\"Berners-Lee\""
+        );
+        assert_eq!(
+            orcid_queries("Jane O'Connor")[0],
+            "given-names:\"Jane\" AND family-name:\"O'Connor\""
+        );
+        assert_eq!(
+            orcid_queries("Jane O'Connor")[1],
+            "given-names:\"O'Connor\" AND family-name:\"Jane\""
+        );
+        assert_eq!(
+            orcid_queries("Jane A\"B")[0],
+            "given-names:\"Jane\" AND family-name:\"A\\\"B\""
+        );
+        assert!(orcid_queries("Cher").is_empty());
+    }
 }

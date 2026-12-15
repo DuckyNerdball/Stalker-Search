@@ -117,7 +117,7 @@ impl SearxngSearch {
                 break;
             }
 
-            let html = resp.text().await.unwrap_or_default();
+            let html = resp.text().await?;
             if html.contains("Making sure you&#39;re not a bot!")
                 || html.contains("Making sure you're not a bot!")
             {
@@ -207,6 +207,54 @@ impl SearchEngine for SearxngSearch {
             }
         }
 
-        self.search_html(&endpoint, dork, max_results).await
+        // JSON is often disabled on an otherwise usable instance. Only report a
+        // failure after the supported HTML fallback has also failed.
+        let result = self.search_html(&endpoint, dork, max_results).await;
+        if result.is_err() {
+            crate::engines::providers::source_failed("searxng", "JSON and HTML searches failed");
+        }
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engines::providers::collect;
+    use crate::models::DorkCategory;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn disabled_json_falls_back_to_public_html_without_a_failure_warning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = SearxngSearch::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            for (status, body) in [(403, "JSON disabled"), (200, "<article class='result'><h3><a href='https://example.test/profile'>Jane Doe</a></h3><p class='content'>Public profile</p></article>")] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = [0; 4096];
+                stream.read(&mut buf).await.unwrap();
+                let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let query = DorkQuery { query: "Jane Doe".into(), description: "Fixture".into(), category: DorkCategory::SocialProfiles };
+        let (result, warnings) = collect(engine.search(&query, 1)).await;
+        let hits = result.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.test/profile");
+        assert!(warnings.is_empty());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_instance_is_reported_without_exposing_its_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = SearxngSearch::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let query = DorkQuery { query: "Private Name".into(), description: "Fixture".into(), category: DorkCategory::SocialProfiles };
+        let (result, warnings) = collect(engine.search(&query, 1)).await;
+        assert!(result.is_err());
+        assert_eq!(warnings, vec!["SearXNG: JSON and HTML searches failed"]);
     }
 }

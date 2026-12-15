@@ -1,11 +1,17 @@
 """Local HTTP regression checks. Run cargo build, then python -m unittest discover -s tests."""
+import concurrent.futures
 import http.client
+import http.server
 import json
+import os
 import re
 from pathlib import Path
 import socket
 import subprocess
 import time
+import tempfile
+import threading
+import urllib.parse
 import unittest
 
 
@@ -14,10 +20,14 @@ class UiServerTests(unittest.TestCase):
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             self.port = reservation.getsockname()[1]
-        binary = Path(__file__).resolve().parents[1] / 'target/debug/stalker-search'
+        self.start_server()
+
+    def start_server(self, env=None):
+        binary = Path(os.environ.get('STALKER_TEST_BINARY',
+            str(Path(__file__).resolve().parents[1] / 'target/debug/stalker-search')))
         self.server = subprocess.Popen(
             [str(binary), 'ui', '--no-open', '--port', str(self.port)],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
         self.addCleanup(self.stop_server)
         for _ in range(100):
             try:
@@ -36,7 +46,7 @@ class UiServerTests(unittest.TestCase):
         self.server.wait(timeout=5)
 
     def request(self, method, path, body=None, headers=None):
-        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=5)
+        connection = http.client.HTTPConnection('127.0.0.1', self.port, timeout=10)
         try:
             auth = {'X-Stalker-Token': self.token} if hasattr(self, 'token') else {}
             auth.update(headers or {})
@@ -58,6 +68,84 @@ class UiServerTests(unittest.TestCase):
                 self.assertIn('Failed to bind', body)
                 _, body = self.request('GET', '/api/status')
                 self.assertFalse(json.loads(body)['active'])
+
+    def test_stop_retains_completed_provider_results(self):
+        self.stop_server()
+        served = threading.Event()
+        release_pending = threading.Event()
+
+        class DelayedProxy(http.server.BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                release_pending.wait(5)
+                try:
+                    self.send_error(503, 'Fixture unavailable')
+                except OSError:
+                    pass
+
+            do_GET = do_CONNECT
+            do_POST = do_CONNECT
+
+            def log_message(self, *args):
+                pass
+
+        class SearchFixture(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+                is_reddit = query.get('q', [''])[0].startswith('site:reddit.com ')
+                results = [{
+                    'title': 'Synthetic Test Person',
+                    'url': 'https://www.reddit.com/r/example/comments/fixture',
+                    'content': 'Synthetic Test Person public fixture',
+                }] if is_reddit else []
+                body = json.dumps({'results': results}).encode()
+                self.send_response(200)
+                self.send_header('Content-Type', 'application/json')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                if is_reddit:
+                    served.set()
+
+            def log_message(self, *args):
+                pass
+
+        proxy = http.server.ThreadingHTTPServer(('127.0.0.1', 0), DelayedProxy)
+        search = http.server.ThreadingHTTPServer(('127.0.0.1', 0), SearchFixture)
+        for server in [proxy, search]:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with tempfile.TemporaryDirectory(prefix='stalker-ui-test-') as temporary:
+                config = Path(temporary) / 'config.toml'
+                search_url = f'http://127.0.0.1:{search.server_port}'
+                config.write_text(f'default_engine = "searxng"\n[searxng]\nbase_url = "{search_url}"\n')
+                proxy_url = f'http://127.0.0.1:{proxy.server_port}'
+                env = dict(os.environ, STALKER_SEARCH_CONFIG=str(config),
+                           STALKER_SEARXNG_URL=search_url)
+                for name in ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY',
+                             'http_proxy', 'https_proxy', 'all_proxy']:
+                    env[name] = proxy_url
+                env['NO_PROXY'] = env['no_proxy'] = '127.0.0.1,localhost'
+                self.start_server(env)
+                with concurrent.futures.ThreadPoolExecutor() as pool:
+                    scan = pool.submit(self.request, 'POST', '/api/scan', json.dumps({
+                        'name': 'Synthetic Test Person', 'browser_mode': 'none',
+                        'pages': 1, 'email_scope': 'target_only'}))
+                    self.assertTrue(served.wait(8), 'Indexed provider did not complete')
+                    time.sleep(.15)
+                    self.assertEqual(self.request('POST', '/api/stop')[0], 200)
+                    status, body = scan.result(timeout=5)
+                    self.assertEqual(status, 200)
+                    report = json.loads(body)
+                    self.assertTrue(report['stopped'])
+                    self.assertGreaterEqual(report['raw_hits_count'], 1)
+                    self.assertTrue(any('reddit.com' in f['domain'] for f in report['findings']))
+                    self.assertFalse(json.loads(self.request('GET', '/api/status')[1])['active'])
+        finally:
+            release_pending.set()
+            self.stop_server()
+            for server in [proxy, search]:
+                server.shutdown()
+                server.server_close()
 
     def test_foreign_origin_and_missing_token_cannot_stop_or_quit(self):
         for path in ['/api/stop', '/api/quit', '/api/clean', '/api/ui_closed']:

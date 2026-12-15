@@ -1,4 +1,6 @@
 pub mod free;
+pub mod providers;
+pub mod public_sources;
 pub mod searxng;
 
 use crate::config::AppConfig;

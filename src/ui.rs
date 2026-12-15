@@ -92,6 +92,7 @@ struct UiScanResponse {
     engine_name: String,
     raw_hits_count: usize,
     stopped: bool,
+    provider_warnings: Vec<String>,
     dorks: Vec<DorkQuery>,
     findings: Vec<AnalyzedFinding>,
     summary: UiSummaryStats,
@@ -345,6 +346,14 @@ fn split_csv(input: &str) -> Vec<String> {
 }
 
 async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
+    let (result, warnings) = crate::engines::providers::collect(execute_ui_scan_inner(req)).await;
+    result.map(|mut report| {
+        report.provider_warnings = warnings;
+        report
+    })
+}
+
+async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
     let _scan_lock = SCAN_LOCK
         .try_lock()
         .map_err(|_| anyhow::anyhow!("A scan is already running."))?;
@@ -402,7 +411,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         } else if incognito {
             "Opening Incognito tabs — keep them open and check if Google asks to Verify Human..."
         } else {
-            "Scanning 18 public datasets and web dorks in background..."
+            "Scanning public sources and web dorks in background..."
         },
     );
 
@@ -427,18 +436,14 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
 
     let mut all_raw_results: Vec<RawSearchResult> = Vec::new();
 
-    // Run 18 Keyless Public APIs, background search dorks, and Browser Companion sync concurrently for maximum speed
+    // Run Public APIs, background search dorks, and Browser Companion sync concurrently for maximum speed
     let bg_max = if open_google || incognito {
         10
     } else {
         effective_max
     };
-    let osint_fut = async {
-        tokio::select! {
-            hits = run_direct_osint_sweep(&target) => hits,
-            _ = wait_until_cancelled() => Vec::new(),
-        }
-    };
+    // The provider collector handles Stop and returns its completed results.
+    let osint_fut = run_direct_osint_sweep(&target);
     let dork_fut = async {
         let mut hits_out = Vec::new();
         for dork in &dorks {
@@ -530,6 +535,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
             || f.domain.contains("instagram.com")
             || f.domain.contains("reddit.com")
             || f.domain.contains("gravatar.com")
+            || f.domain == "bsky.app"
             || f.domain.contains("orcid.org")
             || f.domain.contains("researchgate.net"))
             && profiles.len() < 12
@@ -544,6 +550,7 @@ async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
         engine_name: search_engine.name().to_string(),
         raw_hits_count,
         stopped: was_stopped,
+        provider_warnings: Vec::new(),
         dorks,
         findings,
         summary: UiSummaryStats {
@@ -1424,7 +1431,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
                 <input type="radio" id="mode-background" name="browser_mode" value="none">
                 <label for="mode-background">
                   <span class="radio-title">Background APIs Only</span>
-                  <span class="radio-sub">Silently queries 18 public datasets (GitHub, News, Academic, Calendar, Gravatar) without opening tabs.</span>
+                  <span class="radio-sub">Queries public profiles, code, research, news, and calendar sources without opening tabs.</span>
                 </label>
               </div>
             </div>
@@ -1499,6 +1506,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           <button type="button" id="export-md-btn" class="btn btn-ghost">Export Markdown</button>
           <button type="button" id="export-json-btn" class="btn btn-ghost">Export JSON</button>
         </div>
+      </div>
+
+      <div id="provider-warnings" hidden role="status">
+        <p><strong>Some sources could not be checked. Results may be incomplete.</strong></p>
+        <ul id="provider-warning-list"></ul>
       </div>
 
       <div class="stats-grid">
@@ -1941,7 +1953,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             'Opening Incognito Google Search tabs (Private) — do NOT close tabs; watch for any Verify Human check...';
         } else {
           statusText.textContent =
-            'Scanning 18 public datasets and web dorks in background...';
+            'Scanning public sources and web dorks in background...';
         }
 
         const scanStartedAt = Date.now();
@@ -2063,6 +2075,16 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       function renderReport(data) {
         resultsSection.hidden = false;
+        const warningBox = document.getElementById('provider-warnings');
+        const warningList = document.getElementById('provider-warning-list');
+        warningList.textContent = '';
+        const warnings = data.provider_warnings || [];
+        warningBox.hidden = warnings.length === 0;
+        warnings.forEach((warning) => {
+          const item = document.createElement('li');
+          item.textContent = warning;
+          warningList.appendChild(item);
+        });
         const stopBadge = data.stopped ? ' · Stopped early by user' : '';
         document.getElementById('results-subtitle').textContent =
           `${data.target_label} · ${data.raw_hits_count} raw hits analyzed${stopBadge}`;
@@ -2074,7 +2096,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
         createTagList('fp-emails', data.summary.discovered_emails, 'None');
         createTagList('fp-phones', data.summary.discovered_phones, 'None');
-        createTagList('fp-calendars', data.summary.public_calendars, 'Not exposed');
+        createTagList('fp-calendars', data.summary.public_calendars, warnings.length ? 'None found; some sources unavailable' : 'None found');
         createTagList('fp-profiles', data.summary.profiles, 'None');
 
         renderTableRows();
@@ -2228,6 +2250,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           `## Findings`,
           ``,
         ];
+        if ((d.provider_warnings || []).length) {
+          lines.push('## Incomplete coverage', '');
+          d.provider_warnings.forEach((warning) => lines.push(`- ${warning}`));
+          lines.push('');
+        }
         (d.findings || []).forEach((f, idx) => {
           lines.push(`### ${idx + 1}. [${String(f.risk_level).toUpperCase()}] ${f.title}`);
           lines.push(`- **URL**: ${f.url}`);
