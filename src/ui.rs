@@ -147,14 +147,19 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
         launch_desktop_app_window(&url);
     }
 
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(32));
     let session_token = crate::security::new_token();
     loop {
         let Ok((mut socket, _)) = listener.accept().await else {
             continue;
         };
 
+        let Ok(permit) = connections.clone().try_acquire_owned() else {
+            continue;
+        };
         let session_token = session_token.clone();
         tokio::spawn(async move {
+            let _permit = permit;
             let Some(raw_req) = read_full_http_request(&mut socket).await else {
                 return;
             };

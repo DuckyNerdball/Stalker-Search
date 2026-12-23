@@ -246,45 +246,60 @@ impl FeedTracker {
 
 /// Reads a complete HTTP/1.1 request (headers + full `Content-Length` body) from a TCP stream.
 pub async fn read_full_http_request(socket: &mut TcpStream) -> Option<String> {
-    let mut buf = Vec::with_capacity(16 * 1024);
+    const HEADER_LIMIT: usize = 16 * 1024;
+    let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];
-
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    let mut expected = None;
     loop {
-        let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(4), socket.read(&mut chunk)).await
-        else {
-            break;
-        };
+        let n = tokio::time::timeout_at(deadline, socket.read(&mut chunk))
+            .await
+            .ok()?
+            .ok()?;
         if n == 0 {
-            break;
+            return None;
         }
         buf.extend_from_slice(&chunk[..n]);
-
-        if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            let body_start = hdr_end + 4;
-            let headers_str = String::from_utf8_lossy(&buf[..hdr_end]);
-            let content_len = headers_str
-                .lines()
-                .find_map(|line| {
-                    let lower = line.to_ascii_lowercase();
-                    lower
-                        .strip_prefix("content-length:")
-                        .and_then(|v| v.trim().parse::<usize>().ok())
-                })
-                .unwrap_or(0);
-
-            if buf.len() >= body_start + content_len {
-                break;
+        if expected.is_none() {
+            let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                if buf.len() > HEADER_LIMIT {
+                    return None;
+                }
+                continue;
+            };
+            if end > HEADER_LIMIT {
+                return None;
             }
+            let header = std::str::from_utf8(&buf[..end]).ok()?;
+            let limit = match header.split_whitespace().nth(1)? {
+                "/stalker_feed" => 1024 * 1024,
+                "/api/scan" => 64 * 1024,
+                _ => 8192,
+            };
+            let mut length = None;
+            for line in header.lines().skip(1) {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("transfer-encoding") {
+                    return None;
+                }
+                if name.eq_ignore_ascii_case("content-length") {
+                    if length.is_some() {
+                        return None;
+                    }
+                    length = Some(value.trim().parse::<usize>().ok()?);
+                }
+            }
+            let length = length.unwrap_or(0);
+            if length > limit {
+                return None;
+            }
+            expected = Some(end + 4 + length);
         }
-        if buf.len() > 4 * 1024 * 1024 {
-            break;
+        let total = expected?;
+        if buf.len() >= total {
+            buf.truncate(total);
+            return String::from_utf8(buf).ok();
         }
-    }
-
-    if buf.is_empty() {
-        None
-    } else {
-        Some(String::from_utf8_lossy(&buf).into_owned())
     }
 }
 
@@ -303,7 +318,7 @@ async fn write_plain_response(socket: &mut TcpStream, body: &str) {
 
 async fn handle_bridge_connection(
     mut socket: TcpStream,
-    tx: mpsc::UnboundedSender<BridgeEvent>,
+    tx: mpsc::Sender<BridgeEvent>,
     session: BridgeSession,
 ) {
     let Some(raw_req) = read_full_http_request(&mut socket).await else {
@@ -335,7 +350,7 @@ async fn handle_bridge_connection(
             write_plain_response(&mut socket, "stalker_stopped").await;
             return;
         }
-        let _ = tx.send(BridgeEvent::Ping);
+        let _ = tx.send(BridgeEvent::Ping).await;
         write_plain_response(&mut socket, "stalker_pong").await;
         return;
     }
@@ -349,7 +364,7 @@ async fn handle_bridge_connection(
         if let Some(body_idx) = raw_req.find("\r\n\r\n") {
             let json_body = &raw_req[body_idx + 4..];
             if let Ok(payload) = serde_json::from_str::<CompanionStatusPayload>(json_body) {
-                let _ = tx.send(BridgeEvent::Status(payload));
+                let _ = tx.send(BridgeEvent::Status(payload)).await;
             }
         }
         write_plain_response(&mut socket, "stalker_status_ok").await;
@@ -394,14 +409,16 @@ async fn handle_bridge_connection(
                         engine: "Browser Companion Bridge".to_string(),
                     });
                 }
-                let _ = tx.send(BridgeEvent::Feed {
-                    query: q_label,
-                    batch_id,
-                    results: parsed_results,
-                    count,
-                    done: payload.done,
-                    diag: payload.diag,
-                });
+                let _ = tx
+                    .send(BridgeEvent::Feed {
+                        query: q_label,
+                        batch_id,
+                        results: parsed_results,
+                        count,
+                        done: payload.done,
+                        diag: payload.diag,
+                    })
+                    .await;
             }
         }
         write_plain_response(&mut socket, "stalker_received_ok").await;
@@ -439,7 +456,8 @@ pub async fn accept_companion_results(
         timeout_secs
     );
 
-    let (tx, mut rx) = mpsc::unbounded_channel::<BridgeEvent>();
+    let connections = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+    let (tx, mut rx) = mpsc::channel::<BridgeEvent>(32);
     let mut collected = Vec::new();
     let mut batches_received = 0usize;
     let mut feeds = FeedTracker::default();
@@ -465,9 +483,11 @@ pub async fn accept_companion_results(
             }
             accept_res = listener.accept() => {
                 if let Ok((socket, _)) = accept_res {
+                    let Ok(permit) = connections.clone().try_acquire_owned() else {continue;};
                     let tx_clone = tx.clone();
                     let session = session.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         handle_bridge_connection(socket, tx_clone, session).await;
                     });
                 }
@@ -619,7 +639,7 @@ mod tests {
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(32);
             let owned_session = session.clone();
             let server = tokio::spawn(async move {
                 let (socket, _) = listener.accept().await.unwrap();

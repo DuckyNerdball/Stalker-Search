@@ -73,6 +73,37 @@ class UiServerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Failed to read' if path.is_dir() else 'Invalid TOML', result.stderr)
 
+    def test_slow_connections_are_bounded_and_released(self):
+        clients = []
+        try:
+            for _ in range(40):
+                client = socket.create_connection(('127.0.0.1', self.port), timeout=1)
+                clients.append(client)
+                try:
+                    client.sendall(b'GET / HTTP/1.1\r\n')
+                except OSError:
+                    pass
+            closed = 0
+            for client in reversed(clients):
+                client.settimeout(.05)
+                try:
+                    closed += client.recv(1) == b''
+                except ConnectionResetError:
+                    closed += 1
+                except TimeoutError:
+                    break
+            self.assertGreaterEqual(closed, 8)
+        finally:
+            for client in clients:
+                client.close()
+        for _ in range(20):
+            try:
+                self.assertEqual(self.request('GET', '/')[0], 200)
+                return
+            except OSError:
+                time.sleep(.02)
+        self.fail('UI did not release connection slots')
+
     def test_busy_bridge_does_not_leave_scan_active(self):
         with socket.socket() as blocker:
             blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
