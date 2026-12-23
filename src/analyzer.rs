@@ -367,23 +367,14 @@ pub async fn analyze_results(
     }
 
     let grouped_hits: Vec<GroupedHit> = grouped_map.into_values().collect();
-    let client = Client::builder()
-        .timeout(Duration::from_secs(7))
-        .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36")
-        .build()
-        .unwrap_or_default();
-
     let semaphore = Arc::new(Semaphore::new(2));
     let target_arc = Arc::new(target.clone());
 
     let mut findings: Vec<AnalyzedFinding> = stream::iter(grouped_hits)
         .map(|hit| {
-            let client = client.clone();
             let sem = Arc::clone(&semaphore);
             let target_ref = Arc::clone(&target_arc);
-            async move {
-                evaluate_single_hit(hit, &target_ref, deep_verify, &client, &sem).await
-            }
+            async move { evaluate_single_hit(hit, &target_ref, deep_verify, &sem).await }
         })
         .buffer_unordered(2)
         .collect()
@@ -421,7 +412,6 @@ async fn evaluate_single_hit(
     hit: GroupedHit,
     target: &ScanTarget,
     deep_verify: bool,
-    client: &Client,
     semaphore: &Semaphore,
 ) -> AnalyzedFinding {
     let mut inspect_text = format!("{} {} {}", hit.title, hit.snippet, hit.canonical_url);
@@ -437,8 +427,16 @@ async fn evaluate_single_hit(
             if !is_scan_cancelled() {
                 let page_body = crate::listener::cancel_on_stop(async {
                     tokio::time::sleep(Duration::from_millis(300)).await;
-                    fetch_visible_text_safely(client, &hit.canonical_url).await
-                }).await.flatten();
+                    tokio::time::timeout(
+                        Duration::from_secs(7),
+                        fetch_visible_text_safely(&hit.canonical_url),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                })
+                .await
+                .flatten();
                 if let Some(page_body) = page_body {
                     let body_lower = page_body.to_lowercase();
                     let name_on_page = target
@@ -683,8 +681,62 @@ fn identifier_span(lower: &str, value: &str, handle: bool) -> Option<(usize, usi
         .map(|(i, m)| (i, i + m.len()))
 }
 
-async fn fetch_visible_text_safely(client: &Client, url: &str) -> Option<String> {
-    let resp = client.get(url).send().await.ok()?;
+fn public_address(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr::*;
+    match ip {
+        V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || a == 0
+                || a >= 224
+                || (a == 100 && (64..128).contains(&b))
+                || (a == 198 && matches!(b, 18 | 19))
+                || (a == 192 && matches!((b, c), (0, 0) | (88, 99))))
+        }
+        V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            (0x2000..0x4000).contains(&a)
+                && a != 0x2002
+                && !(a == 0x2001 && (b < 0x200 || b == 0xdb8))
+                && !(a == 0x3fff && b < 0x1000)
+        }
+    }
+}
+
+async fn fetch_visible_text_safely(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return None;
+    }
+    let port = url.port_or_known_default()?;
+    let host = url.host()?;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none());
+    match host {
+        url::Host::Domain(name) => {
+            let addrs: Vec<_> = tokio::net::lookup_host((name, port)).await.ok()?.collect();
+            if addrs.is_empty() || addrs.iter().any(|a| !public_address(a.ip())) {
+                return None;
+            }
+            // Pin the validated addresses so the connector never does a second lookup.
+            builder = builder.resolve_to_addrs(name, &addrs);
+        }
+        url::Host::Ipv4(ip) if public_address(ip.into()) => (),
+        url::Host::Ipv6(ip) if public_address(ip.into()) => (),
+        _ => return None,
+    }
+    let resp = builder.build().ok()?.get(url).send().await.ok()?;
+    visible_text(resp).await
+}
+
+async fn visible_text(resp: reqwest::Response) -> Option<String> {
     if !resp.status().is_success() {
         return None;
     }
@@ -984,5 +1036,23 @@ mod tests {
         assert!(all_leaks.contains(&PiiLeakType::Email("colleague@gmail.com".to_string())));
         assert!(all_leaks.contains(&PiiLeakType::Phone("+44 9876543210".to_string())));
         assert!(all_leaks.contains(&PiiLeakType::Phone("+44 7700900123".to_string())));
+    }
+
+    #[test]
+    fn blocks_nonpublic_destinations() {
+        for ip in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "192.168.1.1",
+            "100.64.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fc00::1",
+            "fe80::1",
+            "2002:7f00:1::",
+        ] {
+            assert!(!public_address(ip.parse().unwrap()), "{ip}");
+        }
+        assert!(public_address("1.1.1.1".parse().unwrap()));
     }
 }
