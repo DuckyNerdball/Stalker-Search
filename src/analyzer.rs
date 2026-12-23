@@ -164,7 +164,11 @@ pub fn matches_full_name_strict(
     // 4. Check explicit user-provided phone numbers (both with & without country code)
     let non_url_text = format!("{} {}", title, snippet);
     for mat in PHONE_CANDIDATE_REGEX.find_iter(&non_url_text) {
-        let digits: String = mat.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
+        let digits: String = mat
+            .as_str()
+            .chars()
+            .filter(|c| c.is_ascii_digit())
+            .collect();
         if target.matches_phone_digits(&digits) {
             return true;
         }
@@ -506,7 +510,10 @@ async fn evaluate_single_hit(
             if seen_phone_digits.insert(cand_digits) {
                 pii_leaks_set.insert(PiiLeakType::Phone(cand_str.to_string()));
             }
-            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
+            if !matched_context
+                .iter()
+                .any(|m| m.starts_with("Target Phone:"))
+            {
                 matched_context.push(format!("Target Phone: {}", cand_str));
             }
         }
@@ -518,7 +525,10 @@ async fn evaluate_single_hit(
             if seen_phone_digits.insert(url_num.to_string()) {
                 pii_leaks_set.insert(PiiLeakType::Phone(url_num.to_string()));
             }
-            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
+            if !matched_context
+                .iter()
+                .any(|m| m.starts_with("Target Phone:"))
+            {
                 matched_context.push(format!("Target Phone: {}", url_num));
             }
         }
@@ -1070,6 +1080,7 @@ mod tests {
             assert!(!matches_full_name_strict(text, "", "", &target), "{text}");
             assert!(!verifies_identity(text, &target));
         }
+        assert!(verifies_identity("+91 98765 43210", &target));
         let hit = RawSearchResult {
             title: "@jane".into(),
             url: "http://127.0.0.1/profile".into(),
