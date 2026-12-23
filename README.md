@@ -91,6 +91,8 @@ Use the companion from the same release or source checkout; older builds cannot 
 
 ---
 
+Google opens up to seven queries. The report lists any queries left to background search. Deep verification keeps only matches confirmed on live public pages and skips redirects. Strict context requires a keyword and also accepts exact target emails, phones or explicit usernames.
+
 ### Optional: Use SearXNG
 
 DuckDuckGo works by default. To use SearXNG, connect an existing instance or start one locally with [Docker installed and running](https://docs.searxng.org/admin/installation-docker.html):

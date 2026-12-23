@@ -403,6 +403,11 @@ async fn run() -> Result<()> {
             } else {
                 BridgeSession::new(queries)
             };
+            if open_google || incognito || listen {
+                for line in crate::dorks::browser_coverage(&dorks) {
+                    eprintln!("{}", crate::report::terminal(line));
+                }
+            }
             let google_urls = session.google_urls();
             let companion_listener = if listen {
                 Some(bind_companion_listener(DEFAULT_COMPANION_PORT).await?)

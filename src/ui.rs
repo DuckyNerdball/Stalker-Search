@@ -353,7 +353,7 @@ fn split_csv(input: &str) -> Vec<String> {
 async fn execute_ui_scan(req: UiScanRequest) -> Result<UiScanResponse> {
     let (result, warnings) = crate::engines::providers::collect(execute_ui_scan_inner(req)).await;
     result.map(|mut report| {
-        report.provider_warnings = warnings;
+        report.provider_warnings.extend(warnings);
         report
     })
 }
@@ -562,7 +562,11 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         engine_name: search_engine.name().to_string(),
         raw_hits_count,
         stopped: was_stopped,
-        provider_warnings: Vec::new(),
+        provider_warnings: if expected_tabs > 0 {
+            crate::dorks::browser_coverage(&dorks)
+        } else {
+            Vec::new()
+        },
         dorks,
         findings,
         summary: UiSummaryStats {

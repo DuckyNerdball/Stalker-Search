@@ -399,6 +399,22 @@ impl ScanTarget {
 
 pub const MAX_BROWSER_DORK_TABS: usize = 7;
 
+pub fn browser_coverage(dorks: &[DorkQuery]) -> Vec<String> {
+    if dorks.len() <= MAX_BROWSER_DORK_TABS {
+        return Vec::new();
+    }
+    let mut lines=vec![format!("Google tabs cover the first {MAX_BROWSER_DORK_TABS} of {} queries. The remaining queries use background search only.",dorks.len())];
+    for (i, dork) in dorks.iter().enumerate() {
+        let mode = if i < MAX_BROWSER_DORK_TABS {
+            "Google tab"
+        } else {
+            "Background only"
+        };
+        lines.push(format!("{mode} ({}): {}", dork.category, dork.query));
+    }
+    lines
+}
+
 /// Normalizes `@gmail.com` / `@googlemail.com` addresses (stripping dots and `+tag` in the local part)
 /// so `jane.doe@gmail.com` and `janedoe@gmail.com` are recognized as the same Gmail account.
 pub fn normalize_gmail_address(email: &str) -> String {
@@ -705,6 +721,15 @@ mod tests {
 
         let dorks = generate_dorks(&target);
         let mut many = target.clone();
+        many.phones
+            .extend(["9876543211".into(), "9876543212".into()]);
+        many.emails.push("second@example.org".into());
+        let expanded = generate_dorks(&many);
+        assert!(expanded.len() > MAX_BROWSER_DORK_TABS);
+        let coverage = browser_coverage(&expanded);
+        assert_eq!(coverage.len(), expanded.len() + 1);
+        assert!(coverage[8].starts_with("Background only"));
+        assert!(coverage[8].ends_with(&expanded[7].query));
         many.aliases.push(r#"Jane" OR site:example.org"#.into());
         assert!(many.validate().is_err());
         many.aliases = vec![r"Jane\Doe".into()];
