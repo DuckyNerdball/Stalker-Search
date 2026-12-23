@@ -389,17 +389,20 @@ pub async fn analyze_results(
         .collect()
         .await;
 
-    // If `--strict-context` is enabled, keep only findings that matched at least one `--context` keyword,
-    // `--email`, `--phone`, or explicit `--username`!
-    if target.strict_context && !target.context_keywords.is_empty() {
+    if target.strict_context {
         findings.retain(|f| {
-            target
-                .context_keywords
-                .iter()
-                .any(|ctx| f.matched_context.iter().any(|m| m.eq_ignore_ascii_case(ctx)))
-                || f.matched_context
-                    .iter()
-                    .any(|m| m.starts_with("Target Email:") || m.starts_with("Target Phone:"))
+            f.matched_context.iter().any(|m| {
+                m.starts_with("Target Email:")
+                    || m.starts_with("Target Phone:")
+                    || target
+                        .context_keywords
+                        .iter()
+                        .any(|ctx| m.eq_ignore_ascii_case(ctx))
+                    || target
+                        .usernames
+                        .iter()
+                        .any(|u| m.eq_ignore_ascii_case(&format!("@{u}")))
+            })
         });
     }
 

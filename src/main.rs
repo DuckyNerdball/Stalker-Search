@@ -129,7 +129,7 @@ enum Commands {
         #[arg(short, long, value_delimiter = ',')]
         context: Vec<String>,
 
-        /// Only show results that match at least one --context keyword (or your --email / --phone)
+        /// Only show results that match at least one --context keyword (or your --email / --phone / --username)
         #[arg(long, default_value_t = false)]
         strict_context: bool,
 
