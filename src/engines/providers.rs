@@ -54,6 +54,7 @@ fn provider_name(host: &str) -> &str {
         "keys.openpgp.org" => "OpenPGP",
         "html.duckduckgo.com" => "DuckDuckGo",
         "searxng" => "SearXNG",
+        "verification" => "Live verification",
         _ => "Configured search provider",
     }
 }

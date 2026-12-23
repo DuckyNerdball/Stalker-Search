@@ -189,7 +189,7 @@ enum Commands {
         #[arg(long, default_value_t = 10)]
         max_per_dork: usize,
 
-        /// Fetch open (non-login-walled) deep links to verify the name is present and scan surrounding text for PII
+        /// Only report matches confirmed on live public pages. Skip redirects and inaccessible pages.
         #[arg(long, default_value_t = false)]
         deep_verify: bool,
 

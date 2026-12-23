@@ -495,7 +495,7 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
     }
 
     let raw_hits_count = all_raw_results.len();
-    let findings = analyze_results(all_raw_results, &target, req.deep_verify && !was_stopped).await;
+    let findings = analyze_results(all_raw_results, &target, req.deep_verify).await;
     let was_stopped = is_scan_cancelled();
     mark_scan_finished();
 
@@ -1455,7 +1455,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
                 <div class="checkbox-item">
                   <input type="checkbox" id="deep-verify" name="deep_verify">
-                  <label for="deep-verify">Deep-Verify Links for Leaks</label>
+                  <label for="deep-verify">Only show matches confirmed on live pages</label>
                 </div>
               </div>
 

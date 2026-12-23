@@ -384,6 +384,18 @@ pub async fn analyze_results(
         .collect()
         .await;
 
+    if deep_verify {
+        let initial = findings.len();
+        findings.retain(|finding| finding.page_verified);
+        if initial > findings.len() {
+            let count = initial - findings.len();
+            crate::engines::providers::source_failed(
+                "verification",
+                &format!("{count} pages omitted because they were skipped, unavailable or had no confirmed match"),
+            );
+        }
+    }
+
     if target.strict_context {
         findings.retain(|f| {
             f.matched_context.iter().any(|m| {
@@ -520,7 +532,7 @@ async fn evaluate_single_hit(
     }
 
     for url_num in hit.canonical_url.split(|c: char| !c.is_ascii_digit()) {
-        if target.matches_phone_digits(url_num) {
+        if !deep_verify && target.matches_phone_digits(url_num) {
             target_pii_matched = true;
             if seen_phone_digits.insert(url_num.to_string()) {
                 pii_leaks_set.insert(PiiLeakType::Phone(url_num.to_string()));
@@ -1095,10 +1107,37 @@ mod tests {
                 .len(),
             1
         );
+        assert!(analyze_results(vec![hit], &target, true).await.is_empty());
         target.full_name = "Jane Doe".into();
         target.usernames.clear();
         assert!(!verifies_identity("Jane Doe-Smith", &target));
         assert!(!verifies_identity("Jane Doe2", &target));
         assert!(verifies_identity("Doe Jane.", &target));
+    }
+
+    #[tokio::test]
+    async fn redirects_errors_and_challenges_are_not_live_evidence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (status, body) in [
+            (302, "Jane Doe"),
+            (404, "Jane Doe"),
+            (200, "Verify you are human"),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                socket.read(&mut [0; 4096]).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status} Fixture\r\nLocation: http://127.0.0.1/\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            let client = Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap();
+            assert!(visible_text(client.get(url).send().await.unwrap())
+                .await
+                .is_none());
+        }
     }
 }
