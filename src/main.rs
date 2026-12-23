@@ -59,6 +59,9 @@ enum Commands {
     /// Wipe all local cached searches and temporary data from disk
     Clean,
 
+    /// Generate a new private pairing code for the Firefox companion
+    Pair,
+
     /// Guided setup to connect a local or self-hosted SearXNG instance
     SearxngSetup,
 
@@ -244,6 +247,7 @@ async fn run() -> Result<()> {
         Commands::Ui { port, no_open } => {
             run_ui_server(port, !no_open).await?;
         }
+        Commands::Pair => crate::security::pair()?,
         Commands::Clean => {
             let removed = QueryCache::purge_disk();
             if removed {
@@ -390,9 +394,15 @@ async fn run() -> Result<()> {
             target.validate()?;
             let dorks = generate_dorks(&target);
 
-            let session = BridgeSession::new(
-                dorks.iter().take(MAX_BROWSER_DORK_TABS).map(|d| d.query.clone()),
-            );
+            let queries = dorks
+                .iter()
+                .take(MAX_BROWSER_DORK_TABS)
+                .map(|d| d.query.clone());
+            let session = if listen {
+                BridgeSession::with_key(queries, &crate::security::pairing_key()?)
+            } else {
+                BridgeSession::new(queries)
+            };
             let google_urls = session.google_urls();
             let companion_listener = if listen {
                 Some(bind_companion_listener(DEFAULT_COMPANION_PORT).await?)

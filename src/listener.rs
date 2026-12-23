@@ -14,16 +14,22 @@ use tokio::sync::{mpsc, Notify};
 
 pub const DEFAULT_COMPANION_PORT: u16 = 60067;
 
-/// Each launched query gets an unguessable credential carried in the URL fragment.
+/// Each tab gets a public nonce. Only the paired companion can derive its credential.
 /// Fragments are not included in HTTP requests to the search provider.
 #[derive(Clone)]
 pub struct BridgeSession {
     queries: Arc<Vec<(String, String)>>,
+    key: ring::hmac::Key,
 }
 
 impl BridgeSession {
     pub fn new(queries: impl IntoIterator<Item = String>) -> Self {
+        Self::with_key(queries, &crate::security::new_token())
+    }
+
+    pub fn with_key(queries: impl IntoIterator<Item = String>, key: &str) -> Self {
         Self {
+            key: ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key.as_bytes()),
             queries: Arc::new(
                 queries
                     .into_iter()
@@ -47,10 +53,18 @@ impl BridgeSession {
             .collect()
     }
 
+    fn proof(&self, nonce: &str) -> String {
+        ring::hmac::sign(&self.key, nonce.as_bytes())
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
     fn query(&self, token: &str) -> Option<&str> {
         self.queries
             .iter()
-            .find(|(key, _)| key == token)
+            .find(|(nonce, _)| self.proof(nonce) == token)
             .map(|(_, query)| query.as_str())
     }
 }
@@ -622,7 +636,8 @@ mod tests {
             .unwrap()
             .strip_prefix("stalker_token=")
             .unwrap();
-        assert_eq!(session.query(token), Some("Example Person"));
+        assert!(session.query(token).is_none());
+        assert_eq!(session.query(&session.proof(token)), Some("Example Person"));
         assert!(session.query("unknown").is_none());
         assert!(BridgeSession::new(["Example Person".to_string()])
             .query(token)
@@ -632,8 +647,10 @@ mod tests {
     #[tokio::test]
     async fn bridge_rejects_unregistered_credentials_and_mismatched_queries() {
         let session = BridgeSession::new(["owned query".to_string()]);
-        let token = session.queries[0].0.clone();
+        let nonce = session.queries[0].0.clone();
+        let token = session.proof(&nonce);
         for (credential, body) in [
+            (nonce.as_str(), r#"{"query":"owned query","results":[]}"#),
             ("unknown", r#"{"query":"owned query","results":[]}"#),
             (token.as_str(), r#"{"query":"other query","results":[]}"#),
         ] {
@@ -723,7 +740,7 @@ mod tests {
         let tokens: Vec<String> = session
             .queries
             .iter()
-            .map(|(token, _)| token.clone())
+            .map(|(token, _)| session.proof(token))
             .collect();
         let server = tokio::spawn(async move {
             accept_companion_results(listener, port, tab_count, 15, session)

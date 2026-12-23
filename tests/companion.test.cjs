@@ -60,13 +60,13 @@ function backgroundHarness(storage = {}) {
   let handler;
   const background = fs.readFileSync(path.join(__dirname, '../companion_extension/background.js'), 'utf8');
   vm.runInNewContext(background, {
-    URL, URLSearchParams, setInterval() {},
+    URL, URLSearchParams, TextEncoder, crypto: require("node:crypto").webcrypto, setInterval() {},
     browser: {
       runtime: { onMessage: { addListener: fn => { handler = fn; } } },
       extension: { isAllowedIncognitoAccess: async () => false },
-      storage: { session: {
-        get: async key => ({ [key]: storage[key] }),
-        set: async value => Object.assign(storage, value),
+      storage: { local: { get: async () => ({pairingKey: "b".repeat(64)}) }, session: {
+        get: async key => ({ [key]: structuredClone(storage[key]) }),
+        set: async value => Object.assign(storage, structuredClone(value)),
         remove: async key => { delete storage[key]; },
       } },
       tabs: { remove: async id => calls.closed.push(id), onRemoved: { addListener() {} } },
@@ -103,7 +103,8 @@ test('owned queries survive pagination and background restart; unrelated navigat
   const next = sender('https://www.google.com/search?q=Example&start=10');
   assert.equal((await resumed.handler({ action: 'bridge_ping' }, next)).ok, true);
   const request = resumed.calls.requests.find(r => r.url.includes(':60067'));
-  assert.equal(request.options.headers['X-Stalker-Scan'], scanToken);
+  assert.equal(request.options.headers['X-Stalker-Scan'],
+    require('node:crypto').createHmac('sha256', 'b'.repeat(64)).update(scanToken).digest('hex'));
   await resumed.handler({ action: 'clean_history', urls: [next.url, 'https://www.google.com/search?q=unrelated'] }, next);
   assert.deepEqual(resumed.calls.deleted, [next.url]);
   assert.equal((await resumed.handler({ action: 'close_tab' }, sender('https://www.google.com/search?q=unrelated'))).status, 403);

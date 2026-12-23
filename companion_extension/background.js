@@ -95,9 +95,17 @@
 
     if (bridgeUrls[message.action]) {
       try {
+        const { pairingKey } = await api.storage.local.get("pairingKey");
+        if (!/^[a-f0-9]{64}$/.test(pairingKey)) return denied();
+        const encoder = new TextEncoder();
+        const signingKey = await crypto.subtle.importKey("raw", encoder.encode(pairingKey),
+          { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+        const signature = await crypto.subtle.sign("HMAC", signingKey, encoder.encode(scan.token));
+        const proof = Array.from(new Uint8Array(signature), b => b.toString(16).padStart(2, "0")).join("");
         const options = {
+          redirect: "error",
           method: message.action === "bridge_ping" ? "GET" : "POST",
-          headers: { "X-Stalker-Companion": "1", "X-Stalker-Scan": scan.token },
+          headers: { "X-Stalker-Companion": "1", "X-Stalker-Scan": proof },
         };
         if (options.method === "POST") {
           options.headers["Content-Type"] = "application/json";

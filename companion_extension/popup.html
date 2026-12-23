@@ -94,8 +94,14 @@
     <span id="status-dot" class="dot"></span>
     <span id="status-text">Checking local bridge (127.0.0.1)...</span>
   </div>
+  <form id="pair">
+    <label for="code">Private code from the app’s <code>pair</code> command</label>
+    <input id="code" type="password" autocomplete="off" required pattern="[a-f0-9]{64}">
+    <button type="submit">Save code</button>
+    <div id="paired" role="status"></div>
+  </form>
   <p class="desc">
-    Privacy-focused local companion. Syncs public Google Search result links across pages to your local app. Zero cookies or personal data are ever transmitted.
+    Privacy-focused local companion. Syncs public Google Search result links across pages to your local app. Search cookies stay in Firefox.
   </p>
   <a class="btn" href="http://127.0.0.1:7878" target="_blank" rel="noopener noreferrer">
     Open Local Dashboard

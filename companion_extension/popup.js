@@ -15,3 +15,11 @@
       text.textContent = "Standby (start app via cargo run)";
     });
 })();
+
+document.getElementById("pair").addEventListener("submit", async event => {
+  event.preventDefault();
+  const code = document.getElementById("code");
+  await browser.storage.local.set({ pairingKey: code.value });
+  code.value = "";
+  document.getElementById("paired").textContent = "Code saved. Start a new scan.";
+});

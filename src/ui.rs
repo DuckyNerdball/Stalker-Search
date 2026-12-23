@@ -422,9 +422,15 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
     );
 
     let _scan_guard = ScanGuard;
-    let session = BridgeSession::new(
-        dorks.iter().take(MAX_BROWSER_DORK_TABS).map(|d| d.query.clone()),
-    );
+    let queries = dorks
+        .iter()
+        .take(MAX_BROWSER_DORK_TABS)
+        .map(|d| d.query.clone());
+    let session = if companion_listener.is_some() {
+        BridgeSession::with_key(queries, &crate::security::pairing_key()?)
+    } else {
+        BridgeSession::new(queries)
+    };
     let google_urls = session.google_urls();
     let companion_task = if let Some(listener) = companion_listener {
         Some(tokio::spawn(async move {

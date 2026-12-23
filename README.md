@@ -75,6 +75,8 @@ Use the companion from the same release or source checkout; older builds cannot 
 
 ---
 
+**Pair once for Google scans with companion 1.4.5.** Run `cargo run --release -- pair` or `.\stalker-search.exe pair` on Windows. Paste the private code into the companion popup and click **Save code**. Running the command again replaces the code.
+
 ## Step 3: Run Your Scan
 
 1. Keep only your companion browser open and launch Stalker Search (`cargo run --release` on Linux, `stalker-search.exe` on Windows, or open **`http://127.0.0.1:7878`**). To run on a custom port instead of `7878`, pass `ui --port <PORT>` (for example `cargo run --release -- ui --port 40152` or `stalker-search.exe ui --port 40152`).
@@ -115,8 +117,7 @@ Search results stay in memory for one scan. On Unix, the CLI saves reports and s
 
 ## Development checks
 
-Scan tab credentials stay in extension memory; ordinary Google tabs are not
-collected or closed. For `scan --listen` without `--open-google`, open the scan
+The companion keeps its pairing key in extension storage. Ordinary Google tabs are left alone. For `scan --listen` without `--open-google`, open the scan
 links printed by the CLI.
 
 Run the local regression checks with:

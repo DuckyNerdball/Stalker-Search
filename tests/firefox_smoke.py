@@ -3,6 +3,8 @@
 Uses a fresh browser profile and a local HTTPS fixture proxy. No Google requests
 are forwarded to the internet. Requires Firefox, OpenSSL, and a WebDriver driver.
 """
+import os
+import shutil
 import queue
 import socket
 import socketserver
@@ -72,7 +74,14 @@ def main():
         with socket.socket() as reservation:
             reservation.bind(('127.0.0.1', 0))
             port = reservation.getsockname()[1]
-        ui = subprocess.Popen([str(ROOT/'target/debug/stalker-search'), 'ui', '--no-open', '--port', str(port)],
+        env = dict(os.environ, STALKER_SEARCH_CONFIG=str(temporary/'config.toml'))
+        subprocess.run([str(ROOT/'target/debug/stalker-search'), 'pair'], env=env,
+                       check=True, stdout=subprocess.DEVNULL)
+        key = (temporary/'companion.key').read_text()
+        addon_dir = shutil.copytree(ROOT/'companion_extension', temporary/'addon')
+        background = addon_dir/'background.js'
+        background.write_text("browser.storage.local.set({pairingKey: '" + key + "'});\n" + background.read_text())
+        ui = subprocess.Popen([str(ROOT/'target/debug/stalker-search'), 'ui', '--no-open', '--port', str(port)], env=env,
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         cli = None
         driver = None
@@ -87,7 +96,7 @@ def main():
             options.set_preference('network.proxy.no_proxies_on', 'localhost,127.0.0.1')
             options.set_preference('datareporting.healthreport.uploadEnabled', False)
             driver = webdriver.Firefox(options=options)
-            addon = driver.install_addon(str(ROOT/'companion_extension'), temporary=True)
+            addon = driver.install_addon(str(addon_dir), temporary=True)
             driver.get(f'http://127.0.0.1:{port}/')
             dashboard = driver.current_window_handle
             wait = WebDriverWait(driver, 15)
@@ -97,7 +106,7 @@ def main():
             print('PASS: authenticated heartbeat on custom UI port', flush=True)
 
             cli = subprocess.Popen([str(ROOT/'target/debug/stalker-search'), 'scan', '--name',
-                                    'Synthetic Test Person', '--listen', '--listen-timeout', '120'],
+                                    'Synthetic Test Person', '--listen', '--listen-timeout', '120'], env=env,
                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
             lines = queue.Queue()
             threading.Thread(target=lambda: [lines.put(line) for line in cli.stdout], daemon=True).start()
