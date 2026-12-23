@@ -438,34 +438,10 @@ async fn evaluate_single_hit(
                 .await
                 .flatten();
                 if let Some(page_body) = page_body {
-                    let body_lower = page_body.to_lowercase();
-                    let name_on_page = target
-                        .exact_name_variants()
-                        .iter()
-                        .any(|v| body_lower.contains(&v.to_lowercase()));
-                    let email_on_page = target
-                        .emails
-                        .iter()
-                        .any(|e| !e.trim().is_empty() && body_lower.contains(&e.trim().to_lowercase()));
-                    let phone_on_page = PHONE_CANDIDATE_REGEX.find_iter(&page_body).any(|m| {
-                        let d: String = m.as_str().chars().filter(|c| c.is_ascii_digit()).collect();
-                        target.matches_phone_digits(&d)
-                    });
-                    if name_on_page || email_on_page || phone_on_page {
+                    if let Some(window) = verified_window(&page_body, target) {
                         page_verified = true;
+                        inspect_text = window;
                     }
-                    let anchor_term = if !target.full_name.trim().is_empty() {
-                        target.full_name.as_str()
-                    } else if let Some(em) = target.emails.first() {
-                        em.as_str()
-                    } else if let Some(ph) = target.phones.first() {
-                        ph.as_str()
-                    } else {
-                        ""
-                    };
-                    let window = extract_context_window(&page_body, anchor_term, 500);
-                    inspect_text.push(' ');
-                    inspect_text.push_str(&window);
                 }
             }
         }
@@ -587,9 +563,9 @@ async fn evaluate_single_hit(
     let variants = target.exact_name_variants();
     let exact_phrase_matched = variants
         .iter()
-        .any(|v| inspect_lower.contains(&v.to_lowercase()));
+        .any(|v| identifier(&inspect_lower, v, false));
     for alt_v in variants.iter().skip(1) {
-        if inspect_lower.contains(&alt_v.to_lowercase()) {
+        if identifier(&inspect_lower, alt_v, false) {
             matched_context.push(format!("Variant: \"{}\"", alt_v));
         }
     }
@@ -679,6 +655,40 @@ fn identifier_span(lower: &str, value: &str, handle: bool) -> Option<(usize, usi
                         && after[1..].chars().next().is_none_or(char::is_whitespace)))
         })
         .map(|(i, m)| (i, i + m.len()))
+}
+
+// Limit leak scoring to the vicinity of live evidence, never a stale snippet.
+fn verified_window(body: &str, target: &ScanTarget) -> Option<String> {
+    let lower = body.to_lowercase();
+    let email = EMAIL_REGEX
+        .find_iter(&lower)
+        .find(|m| target.matches_target_email(m.as_str()));
+    let phone = PHONE_CANDIDATE_REGEX.find_iter(&lower).find(|m| {
+        target.matches_phone_digits(
+            &m.as_str()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect::<String>(),
+        )
+    });
+    let (start, end) = if let Some(m) = email.or(phone) {
+        (m.start(), m.end())
+    } else {
+        target
+            .exact_name_variants()
+            .iter()
+            .map(|v| (v, false))
+            .chain(target.usernames.iter().map(|v| (v, true)))
+            .find_map(|(v, handle)| identifier_span(&lower, v, handle))?
+    };
+    let left = lower.ceil_char_boundary(start.saturating_sub(500));
+    let right = lower.floor_char_boundary((end + 500).min(lower.len()));
+    Some(lower[left..right].to_owned())
+}
+
+#[cfg(test)]
+fn verifies_identity(body: &str, target: &ScanTarget) -> bool {
+    verified_window(body, target).is_some()
 }
 
 fn public_address(ip: std::net::IpAddr) -> bool {
@@ -779,28 +789,6 @@ async fn visible_text(resp: reqwest::Response) -> Option<String> {
         }
     }
     Some(text)
-}
-
-fn extract_context_window(text: &str, name: &str, radius: usize) -> String {
-    let lower = text.to_lowercase();
-    let target = name.to_lowercase();
-    if let Some(idx) = lower.find(&target) {
-        let start = idx.saturating_sub(radius);
-        let end = (idx + target.len() + radius).min(text.len());
-        let valid_start = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .find(|&i| i >= start)
-            .unwrap_or(0);
-        let valid_end = text
-            .char_indices()
-            .map(|(i, _)| i)
-            .rfind(|&i| i <= end)
-            .unwrap_or(text.len());
-        text[valid_start..valid_end].to_string()
-    } else {
-        text.chars().take(radius * 2).collect()
-    }
 }
 
 fn build_remediation_guidance(
@@ -1054,5 +1042,52 @@ mod tests {
             assert!(!public_address(ip.parse().unwrap()), "{ip}");
         }
         assert!(public_address("1.1.1.1".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn complete_identifiers_and_strict_context() {
+        let mut target = ScanTarget {
+            full_name: String::new(),
+            aliases: vec![],
+            usernames: vec!["jane".into()],
+            context_keywords: vec!["unrelated".into()],
+            emails: vec!["jane@example.com".into()],
+            phones: vec!["9876543210".into()],
+            phone_country_code: "+91".into(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
+            auto_handles: false,
+            strict_context: true,
+        };
+        for text in [
+            "xjane@example.com",
+            "jane@example.com.attacker.test",
+            "janedoe2",
+            "xjane",
+            "jane_1",
+            "jane.smith",
+        ] {
+            assert!(!matches_full_name_strict(text, "", "", &target), "{text}");
+            assert!(!verifies_identity(text, &target));
+        }
+        let hit = RawSearchResult {
+            title: "@jane".into(),
+            url: "http://127.0.0.1/profile".into(),
+            snippet: String::new(),
+            engine: "fixture".into(),
+            category: DorkCategory::GeneralMentions,
+            dork_used: String::new(),
+        };
+        assert_eq!(
+            analyze_results(vec![hit.clone()], &target, false)
+                .await
+                .len(),
+            1
+        );
+        target.full_name = "Jane Doe".into();
+        target.usernames.clear();
+        assert!(!verifies_identity("Jane Doe-Smith", &target));
+        assert!(!verifies_identity("Jane Doe2", &target));
+        assert!(verifies_identity("Doe Jane.", &target));
     }
 }
