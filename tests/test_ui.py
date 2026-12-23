@@ -56,6 +56,36 @@ class UiServerTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_pairing_requires_dashboard_and_explicit_replacement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.stop_server()
+            env = dict(os.environ, STALKER_SEARCH_CONFIG=str(Path(folder) / 'config.toml'))
+            self.start_server(env)
+            key = Path(folder) / 'companion.key'
+            headers = {'Origin': f'http://127.0.0.1:{self.port}'}
+            for invalid in [{}, {'Origin': 'moz-extension://example'},
+                            {**headers, 'X-Stalker-Token': 'invalid'}]:
+                self.assertEqual(self.request('POST', '/api/pair', 'create', invalid)[0], 403)
+            self.assertEqual(self.request('GET', '/api/pair', headers=headers)[0], 403)
+            self.assertFalse(key.exists())
+            status, body = self.request('POST', '/api/pair', 'create', headers)
+            self.assertEqual(status, 200)
+            original = json.loads(body)['code']
+            self.assertRegex(original, r'^[0-9a-f]{64}$')
+            self.assertEqual(key.read_text(), original)
+            self.stop_server()
+            self.start_server(env)
+            html = self.request('GET', '/')[1]
+            self.assertNotIn(original, html)
+            self.assertIn('let hasKey = true;', html)
+            self.assertEqual(self.request('POST', '/api/pair', 'create', headers)[0], 409)
+            self.assertEqual(key.read_text(), original)
+            status, body = self.request('POST', '/api/pair', 'replace', headers)
+            self.assertEqual(status, 200)
+            self.assertNotEqual(key.read_text(), original)
+            self.assertEqual(key.read_text(), json.loads(body)['code'])
+            self.stop_server()
+
     def test_rejects_invalid_inputs_before_scanning(self):
         for field, value, message in [('strict_context', True, 'context keyword'),
                                       ('aliases', 'Jane" OR example', 'quotes')]:

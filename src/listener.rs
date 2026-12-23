@@ -80,6 +80,7 @@ pub struct CompanionLiveState {
     pub expected_tabs: usize,
     pub tabs_pinged: usize,
     pub tabs_completed: usize,
+    pub tabs_skipped: usize,
     pub results_count: usize,
     pub human_verify_needed: bool,
     pub status_message: String,
@@ -154,6 +155,7 @@ pub fn set_scan_live_state(active: bool, browser_mode: &str, expected_tabs: usiz
             expected_tabs,
             tabs_pinged: 0,
             tabs_completed: 0,
+            tabs_skipped: 0,
             results_count: 0,
             human_verify_needed: false,
             status_message: message.to_string(),
@@ -476,6 +478,7 @@ pub async fn accept_companion_results(
     let mut batches_received = 0usize;
     let mut feeds = FeedTracker::default();
     let mut hard_deadline = tokio::time::Instant::now() + Duration::from_secs(timeout_secs);
+    let verification_limit = hard_deadline + Duration::from_secs(90);
     let mut idle_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
 
     loop {
@@ -522,7 +525,7 @@ pub async fn accept_companion_results(
                     BridgeEvent::Status(payload) => {
                         if payload.status == "human_verify_needed" {
                             hard_deadline = hard_deadline.max(
-                                tokio::time::Instant::now() + Duration::from_secs(90),
+                                (tokio::time::Instant::now() + Duration::from_secs(90)).min(verification_limit),
                             );
                             idle_deadline = idle_deadline.max(
                                 tokio::time::Instant::now() + Duration::from_secs(60),
@@ -573,9 +576,15 @@ pub async fn accept_companion_results(
                         if let Ok(mut st) = LIVE_STATE.lock() {
                             st.tabs_completed = batches_received;
                             st.results_count += count;
+                            if done && matches!(diag.as_deref(), Some("sign_in_required" | "verification_skipped")) {
+                                st.tabs_skipped += 1;
+                            }
+                            if batches_received >= expected_batches {
+                                st.human_verify_needed = false;
+                            }
                             st.status_message = format!(
-                                "Synced {}/{} Google tabs ({} results collected) — keep tabs open until finished.",
-                                batches_received, expected_batches, st.results_count
+                                "Finished {}/{} Google tabs ({} skipped, {} results collected). Close any tab asking you to sign in.",
+                                batches_received, expected_batches, st.tabs_skipped, st.results_count
                             );
                         }
                         let diag_suffix = match (&diag, count) {

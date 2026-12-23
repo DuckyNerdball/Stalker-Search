@@ -119,13 +119,18 @@ fn pairing_path() -> anyhow::Result<std::path::PathBuf> {
     Ok(crate::config::AppConfig::config_path()?.with_file_name("companion.key"))
 }
 
-pub fn pair() -> anyhow::Result<()> {
+pub fn generate_pairing_key() -> anyhow::Result<String> {
     let path = pairing_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let key = new_token();
     private_write(&path, &key)?;
+    Ok(key)
+}
+
+pub fn pair() -> anyhow::Result<()> {
+    let key = generate_pairing_key()?;
     println!("Paste this private code into the Firefox companion popup. Running pair again revokes the old code.\n{key}");
     Ok(())
 }
@@ -134,7 +139,7 @@ pub fn pairing_key() -> anyhow::Result<String> {
     let key = std::fs::read_to_string(pairing_path()?).unwrap_or_default();
     anyhow::ensure!(
         key.len() == 64 && key.bytes().all(|c| c.is_ascii_hexdigit()),
-        "Run the pair command and save the code in the Firefox companion before scanning."
+        "Select Pair Firefox or run the pair command, then save the code in the Firefox companion before scanning."
     );
     Ok(key)
 }

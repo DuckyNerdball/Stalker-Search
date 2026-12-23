@@ -190,7 +190,9 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
             if first_line.starts_with("GET / ") || first_line.starts_with("GET /index.html")
             {
                 LAST_UI_POLL_MS.store(now_epoch_ms(), Ordering::Relaxed);
-                let html = INDEX_HTML.replace("__STALKER_SESSION_TOKEN__", &session_token);
+                let html = INDEX_HTML
+                    .replace("__STALKER_SESSION_TOKEN__", &session_token)
+                    .replace("__HAS_PAIRING_KEY__", if crate::security::pairing_key().is_ok() { "true" } else { "false" });
                 let body = html.as_bytes();
                 let headers = format!(
                     "HTTP/1.1 200 OK\r\n\
@@ -205,6 +207,18 @@ pub async fn run_ui_server(port: u16, auto_open: bool) -> Result<()> {
                 );
                 let _ = socket.write_all(headers.as_bytes()).await;
                 let _ = socket.write_all(body).await;
+            } else if path == "/api/pair" {
+                // Only the dashboard may rotate the key. Never return a stored key.
+                let origin = format!("http://127.0.0.1:{port}");
+                if first_line != "POST /api/pair HTTP/1.1"
+                    || crate::security::header(&raw_req, "Origin") != Some(origin.as_str())
+                {
+                    let _ = socket.write_all(crate::security::FORBIDDEN.as_bytes()).await;
+                    return;
+                }
+                let (status, body) = pairing_response(raw_req.split_once("\r\n\r\n").map_or("", |(_, b)| b));
+                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(response.as_bytes()).await;
             } else if first_line.starts_with("GET /api/status") {
                 LAST_UI_POLL_MS.store(now_epoch_ms(), Ordering::Relaxed);
                 let st = get_scan_live_state();
@@ -414,9 +428,9 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         &req.browser_mode,
         expected_tabs,
         if open_google {
-            "Opening Google tabs for Name, Email & Phone — keep them open until scanning completes..."
+            "Opening Google tabs. Close any tab asking you to sign in. Other tabs can continue."
         } else if incognito {
-            "Opening Incognito tabs — keep them open and check if Google asks to Verify Human..."
+            "Opening Google tabs. Close any tab asking you to sign in. Other tabs can continue."
         } else {
             "Scanning public sources and web dorks in background..."
         },
@@ -590,7 +604,15 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         raw_hits_count,
         stopped: was_stopped,
         provider_warnings: if expected_tabs > 0 {
-            crate::dorks::browser_coverage(&dorks)
+            let mut coverage = crate::dorks::browser_coverage(&dorks);
+            let state = get_scan_live_state();
+            let incomplete = expected_tabs.saturating_sub(state.tabs_completed) + state.tabs_skipped;
+            if incomplete > 0 {
+                coverage.push(format!(
+                    "Google results may be incomplete. {incomplete} of {expected_tabs} tabs were skipped or did not finish. You can close any sign in prompt."
+                ));
+            }
+            coverage
         } else {
             Vec::new()
         },
@@ -607,6 +629,26 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
             profiles,
         },
     })
+}
+
+fn pairing_response(action: &str) -> (&'static str, String) {
+    use serde_json::json;
+    let Ok(_guard) = SCAN_LOCK.try_lock() else {
+        return (
+            "409 Conflict",
+            json!({"error":"Finish the current scan first."}).to_string(),
+        );
+    };
+    if action != "replace" && (action != "create" || crate::security::pairing_key().is_ok()) {
+        return (
+            "409 Conflict",
+            json!({"error":"Reload the dashboard before replacing a code."}).to_string(),
+        );
+    }
+    match crate::security::generate_pairing_key() {
+        Ok(code) => ("200 OK", json!({"code":code}).to_string()),
+        Err(_) => ("500 Internal Server Error", json!({"error":"Could not save the code. Check your settings folder permissions."}).to_string()),
+    }
 }
 
 const INDEX_HTML: &str = r#"<!DOCTYPE html>
@@ -706,6 +748,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
 
     .header-actions {
+      flex-wrap: wrap;
       display: flex;
       align-items: center;
       gap: 0.65rem;
@@ -1293,6 +1336,18 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       color: #a3a3a3;
       max-width: 280px;
     }
+    #pair-dialog {
+      width: min(490px, 94vw); padding: 1.6rem; border-radius: 14px;
+      color: var(--text); background: var(--surface-elevated); border: 1px solid var(--border-strong);
+    }
+    #pair-dialog::backdrop { background: rgba(0,0,0,.78); }
+    #pair-dialog h2 { margin: 0; font-size: 1.3rem; }
+    #pair-dialog p, #pair-dialog li { color: #ccc; margin: .85rem 0; }
+    #pair-dialog ol { padding-left: 1.2rem; }
+    #pair-dialog a { color: white; text-underline-offset: 3px; }
+    #pair-dialog footer { display:flex; flex-wrap:wrap; gap:.5rem; margin-top:1rem; }
+    #pair-code { width:100%; padding:.6rem; font: 14px monospace; resize:none; }
+    #pair-message { color: #ddd; }
   </style>
 </head>
 <body>
@@ -1304,7 +1359,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <span>Open-Source Digital Footprint Scanner</span>
       </div>
       <div class="header-actions">
-        <span id="companion-pill" class="privacy-pill">127.0.0.1 Local &bull; Zero Cookies or Logs</span>
+        <span id="companion-pill" class="privacy-pill">127.0.0.1 Local</span>
+        <button type="button" id="pair-open" class="btn btn-ghost">Pair Firefox</button>
         <button type="button" id="purge-btn" class="btn btn-ghost">
           Clear Cache
         </button>
@@ -1315,6 +1371,24 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     </div>
   </header>
 
+  <dialog id="pair-dialog" aria-labelledby="pair-title">
+    <h2 id="pair-title">Pair Firefox for Google scans</h2>
+    <p id="pair-info"></p>
+    <ol>
+      <li><a href="https://addons.mozilla.org/en-US/firefox/addon/stalker-search-companion/" target="_blank" rel="noopener noreferrer">Get Companion 1.4.6</a> in Firefox. If this opens in another browser, copy the link into Firefox.</li>
+      <li>Generate and copy your private code below. Keep it private.</li>
+      <li>In Firefox, open Extensions → Stalker Search Companion. Paste the code and select <strong>Save code</strong>.</li>
+    </ol>
+    <div id="pair-result" hidden>
+      <textarea id="pair-code" aria-label="Private pairing code" rows="2" readonly autocomplete="off" spellcheck="false"></textarea>
+      <button class="btn btn-primary" id="pair-copy">Copy code</button>
+    </div>
+    <div id="pair-message" role="status"></div>
+    <footer>
+      <button class="btn btn-primary" id="pair-generate">Generate code</button>
+      <button class="btn btn-ghost" id="pair-close">Skip for now</button>
+    </footer>
+  </dialog>
   <main>
     <section class="card" aria-labelledby="search-heading">
       <h2 id="search-heading" class="visually-hidden">Search Parameters</h2>
@@ -1480,7 +1554,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             </div>
 
             <div id="precaution-note" class="precaution-note">
-              <strong>Precaution:</strong> Do not close the opened Google Search browser tabs until scanning finishes. Once complete, searched query URLs are automatically removed from browser history.
+              <strong>Precaution:</strong> If Google asks you to sign in, close that tab. You can skip verification without entering account details. Leave other tabs open to sync.
             </div>
 
             <div class="options-bar">
@@ -1526,7 +1600,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
     <div id="verify-alert" class="verify-alert" role="alert">
       <strong id="verify-alert-title">Human Verification Needed in Incognito Window</strong>
-      <span id="verify-alert-body">Please check your Private / Incognito browser tabs and complete Google's "Verify you are human" check. Do NOT close those tabs until complete.</span>
+      <span id="verify-alert-body">If Google asks you to sign in, close that tab. You can skip verification without entering account details. Leave other tabs open to sync.</span>
     </div>
 
     <div id="status-bar" class="status-bar" role="status" aria-live="polite" style="justify-content:space-between;">
@@ -1647,6 +1721,74 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
 
     (function () {
+      let hasKey = __HAS_PAIRING_KEY__;
+      const pairing = id => document.getElementById('pair-' + id);
+      const dialog = pairing('dialog');
+      const generate = pairing('generate');
+      const code = pairing('code');
+      const message = pairing('message');
+      let hideTimer;
+      function clearCode() {
+        clearTimeout(hideTimer);
+        code.value = '';
+        pairing('result').hidden = true;
+        generate.hidden = false;
+        message.textContent = '';
+      }
+      function openPairing() {
+        clearCode();
+        pairing('info').textContent = hasKey
+          ? 'A code already exists. If you changed browsers, reinstalled Firefox or removed the extension, replace the code and save it in your new profile.'
+          : 'Set this up once per browser profile. You can skip this step for background searches.';
+        generate.textContent = hasKey ? 'Replace code' : 'Generate code';
+        pairing('close').textContent = hasKey ? 'Close' : 'Skip for now';
+        dialog.showModal();
+      }
+      pairing('open').onclick = openPairing;
+      pairing('close').onclick = () => dialog.close();
+      dialog.onclose = clearCode;
+      window.addEventListener('pagehide', clearCode);
+      generate.onclick = async () => {
+        if (hasKey && !confirm('Replace the code? All profiles using the old code will need the new one for future scans.')) return;
+        generate.disabled = true;
+        try {
+          const response = await apiFetch('/api/pair', {method:'POST', body:hasKey ? 'replace' : 'create'});
+          const result = await response.json();
+          if (!response.ok) {
+            message.textContent = result.error;
+            return;
+          }
+          hasKey = true;
+          if (!dialog.open) return;
+          generate.hidden = true;
+          generate.textContent = 'Replace code';
+          pairing('close').textContent = 'Done';
+          pairing('info').textContent = 'Save this code once. It stays valid across restarts.';
+          code.value = result.code;
+          pairing('result').hidden = false;
+          pairing('copy').focus();
+          message.textContent = 'The code will be hidden in two minutes.';
+          hideTimer = setTimeout(() => {
+            clearCode();
+            message.textContent = 'Code hidden. If you missed it, select Replace code.';
+          }, 120000);
+        } catch {
+          message.textContent = 'Could not reach the app. Reload the dashboard and try again.';
+        } finally {
+          generate.disabled = false;
+        }
+      };
+      pairing('copy').onclick = async () => {
+        try {
+          await navigator.clipboard.writeText(code.value);
+          message.textContent = 'Copied. Paste into the Firefox companion and select Save code.';
+        } catch {
+          code.select();
+          message.textContent = 'Use the Copy command to copy the selected code.';
+        }
+      };
+      if (!hasKey) openPairing();
+
       const form = document.getElementById('scan-form');
       const nameInput = document.getElementById('full-name');
       const emailInput = document.getElementById('email');
@@ -1761,7 +1903,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           precautionNote.appendChild(b);
           precautionNote.appendChild(
             document.createTextNode(
-              'Do NOT close the opened Google Search tabs while scanning. Each tab will automatically remove its search URL from browser history and auto-close itself once synced.'
+              'If Google asks you to sign in, close that tab. You can skip verification without entering account details. Leave other tabs open to sync.'
             )
           );
         } else if (mode === 'incognito') {
@@ -1788,7 +1930,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
             precautionNote.appendChild(b);
             precautionNote.appendChild(
               document.createTextNode(
-                'Keep the Private / Incognito tabs open while scanning (complete any "Verify you are human" check directly inside the Private tab). Tabs will auto-close automatically once synced.'
+                'If Google asks you to sign in, close that tab. You can skip verification without entering account details. Leave other tabs open to sync.'
               )
             );
           } else {
@@ -1972,6 +2114,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         const browserMode =
           document.querySelector('input[name="browser_mode"]:checked')?.value || 'open_google';
 
+        if (!hasKey && ['open_google', 'incognito'].includes(browserMode)) {
+          openPairing();
+          return;
+        }
         if (
           browserMode === 'incognito' &&
           document.documentElement.dataset.stalkerIncognitoAllowed === 'false'
@@ -1995,10 +2141,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         statusBar.classList.add('active');
         if (browserMode === 'open_google') {
           statusText.textContent =
-            'Opening Google Search tabs for Name, Email & Phone — do NOT close opened tabs until sync finishes...';
+            'Opening Google tabs. Close any tab asking you to sign in. Other tabs can continue.';
         } else if (browserMode === 'incognito') {
           statusText.textContent =
-            'Opening Incognito Google Search tabs (Private) — do NOT close tabs; watch for any Verify Human check...';
+            'Opening Google tabs. Close any tab asking you to sign in. Other tabs can continue.';
         } else {
           statusText.textContent =
             'Scanning public sources and web dorks in background...';
@@ -2015,22 +2161,18 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
               if (st.status_message) {
                 statusText.textContent = st.status_message;
               }
-              if (st.human_verify_needed) {
-                verifyAlertTitle.textContent = 'Action Needed: Verify Human in Browser Tab';
+              if (!isScanningNow) return;
+              const waiting = st.active && st.tabs_completed < st.expected_tabs;
+              const delayed = waiting && Date.now() - scanStartedAt > 8000;
+              if (waiting && (st.human_verify_needed || delayed)) {
+                verifyAlertTitle.textContent = 'No Google account required';
                 verifyAlertBody.textContent =
-                  st.status_message ||
-                  'Google asked to verify you are human in an opened browser tab. Complete the verification directly inside that tab (keep tabs open) — results will sync automatically once unlocked.';
+                  'Close any tab asking you to sign in. For a CAPTCHA, choose Skip this tab or complete it manually. Other tabs can continue.' +
+                  (browserMode === 'incognito' && !st.tabs_pinged
+                    ? ' Check that Firefox allows the companion in private windows.' : '');
                 verifyAlert.classList.add('active');
-              } else if (
-                browserMode === 'incognito' &&
-                st.tabs_pinged === 0 &&
-                Date.now() - scanStartedAt > 4500
-              ) {
-                verifyAlertTitle.textContent =
-                  'Check Your Private / Incognito Window (Verify Human or Private Permission)';
-                verifyAlertBody.textContent =
-                  'No Incognito tab has synced yet. Switch to your Private/Incognito window: if Google is asking "Verify you are human", complete it in the Incognito tabs and keep them open. Also verify "Run in Private Windows: Allow" is enabled for Stalker Search Companion in about:addons.';
-                verifyAlert.classList.add('active');
+              } else {
+                verifyAlert.classList.remove('active');
               }
             } catch (_) {}
           }, 650);
