@@ -413,30 +413,6 @@ pub fn normalize_gmail_address(email: &str) -> String {
     lower
 }
 
-/// Identifies whether a dork label (`dork_used`) came from an independent exact Email dork or
-/// independent exact Phone dork (rather than a general Name-only query).
-pub fn classify_direct_pii_query(dork_used: &str, target: &ScanTarget) -> (bool, bool) {
-    let lower = dork_used.to_lowercase();
-    let has_name = target
-        .exact_name_variants()
-        .iter()
-        .any(|v| !v.is_empty() && lower.contains(&v.to_lowercase()));
-    if has_name {
-        return (false, false);
-    }
-
-    let is_email_dork = target.emails.iter().any(|e| {
-        let t = e.trim().to_lowercase();
-        !t.is_empty() && lower.contains(&t)
-    });
-    let is_phone_dork = target
-        .phone_variants()
-        .iter()
-        .any(|p| !p.is_empty() && lower.contains(&p.to_lowercase()));
-
-    (is_email_dork, is_phone_dork)
-}
-
 /// Generates targeted Google dork queries for Name, Email, Phone Number (with & without Country Code),
 /// Context, and optional Name-associated Gmail/Phone leak discovery.
 /// Ordered so independent Email and Phone searches ALWAYS get top priority alongside Name!

@@ -1,4 +1,4 @@
-use crate::dorks::{classify_direct_pii_query, ScanTarget};
+use crate::dorks::ScanTarget;
 use crate::listener::is_scan_cancelled;
 use crate::models::{
     AnalyzedFinding, DorkCategory, LeakScope, PiiLeakType, RawSearchResult, RiskLevel,
@@ -155,13 +155,6 @@ pub fn matches_full_name_strict(
         return true;
     }
 
-    // 3. Check explicit user-provided emails (including Gmail dot-insensitivity)
-    for email in &target.emails {
-        let e_lower = email.trim().to_lowercase();
-        if !e_lower.is_empty() && raw_combined.contains(&e_lower) {
-            return true;
-        }
-    }
     for mat in EMAIL_REGEX.find_iter(&raw_combined) {
         if target.matches_target_email(mat.as_str()) {
             return true;
@@ -233,8 +226,6 @@ struct GroupedHit {
     snippet: String,
     categories: Vec<DorkCategory>,
     dorks_matched: Vec<String>,
-    exact_email_dork_verified: bool,
-    exact_phone_dork_verified: bool,
 }
 
 /// Normalizes a URL by stripping common tracking parameters and fragment identifiers.
@@ -337,12 +328,7 @@ pub async fn analyze_results(
     let mut grouped_map: HashMap<String, GroupedHit> = HashMap::new();
 
     for hit in raw_results {
-        let (is_email_dork, is_phone_dork) = classify_direct_pii_query(&hit.dork_used, target);
-        let companion_pii_verified =
-            hit.engine == "Browser Companion Bridge" && (is_email_dork || is_phone_dork);
-
-        if !companion_pii_verified
-            && !matches_full_name_strict(&hit.title, &hit.snippet, &hit.url, target)
+        if !matches_full_name_strict(&hit.title, &hit.snippet, &hit.url, target)
         {
             continue;
         }
@@ -362,16 +348,7 @@ pub async fn analyze_results(
                 snippet: hit.snippet.clone(),
                 categories: Vec::new(),
                 dorks_matched: Vec::new(),
-                exact_email_dork_verified: false,
-                exact_phone_dork_verified: false,
             });
-
-        if hit.engine == "Browser Companion Bridge" && is_email_dork {
-            entry.exact_email_dork_verified = true;
-        }
-        if hit.engine == "Browser Companion Bridge" && is_phone_dork {
-            entry.exact_phone_dork_verified = true;
-        }
 
         if !entry.categories.contains(&hit.category) {
             entry.categories.push(hit.category);
@@ -540,34 +517,6 @@ async fn evaluate_single_hit(
         }
     }
 
-    for t_email in &target.emails {
-        let te = t_email.trim().to_lowercase();
-        if !te.is_empty() && inspect_lower.contains(&te) {
-            target_pii_matched = true;
-            if seen_emails.insert(te.clone()) {
-                pii_leaks_set.insert(PiiLeakType::Email(te.clone()));
-            }
-            let badge = format!("Target Email: {}", te);
-            if !matched_context.contains(&badge) {
-                matched_context.push(badge);
-            }
-        }
-    }
-
-    if hit.exact_email_dork_verified && !target.emails.is_empty() {
-        let primary_email = target.emails[0].trim().to_lowercase();
-        if !primary_email.is_empty() {
-            target_pii_matched = true;
-            if seen_emails.insert(primary_email.clone()) {
-                pii_leaks_set.insert(PiiLeakType::Email(primary_email.clone()));
-            }
-            let badge = format!("Target Email: {}", primary_email);
-            if !matched_context.contains(&badge) {
-                matched_context.push(badge);
-            }
-        }
-    }
-
     // --- Phone Leak Detection (respecting `target.phone_scope` & Country Code) ---
     let text_without_url = inspect_text.replace(&hit.canonical_url, " ");
     let mut seen_phone_digits: HashSet<String> = HashSet::new();
@@ -594,20 +543,6 @@ async fn evaluate_single_hit(
             }
             if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
                 matched_context.push(format!("Target Phone: {}", url_num));
-            }
-        }
-    }
-
-    if hit.exact_phone_dork_verified && !target.phones.is_empty() {
-        let primary_phone = target.phones[0].trim().to_string();
-        let p_digits: String = primary_phone.chars().filter(|c| c.is_ascii_digit()).collect();
-        if !primary_phone.is_empty() {
-            target_pii_matched = true;
-            if seen_phone_digits.insert(p_digits) {
-                pii_leaks_set.insert(PiiLeakType::Phone(primary_phone.clone()));
-            }
-            if !matched_context.iter().any(|m| m.starts_with("Target Phone:")) {
-                matched_context.push(format!("Target Phone: {}", primary_phone));
             }
         }
     }
@@ -889,6 +824,40 @@ fn build_remediation_guidance(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn companion_query_alone_is_not_identity_evidence() {
+        let target = ScanTarget {
+            full_name: String::new(),
+            aliases: vec![],
+            usernames: vec![],
+            context_keywords: vec![],
+            emails: vec!["jane@example.com".into(), "second@example.org".into()],
+            phones: vec!["9876543210".into()],
+            phone_country_code: "+91".into(),
+            email_scope: LeakScope::TargetOnly,
+            phone_scope: LeakScope::TargetOnly,
+            auto_handles: false,
+            strict_context: false,
+        };
+        let mut hit = RawSearchResult {
+            title: "Directory".into(),
+            url: "https://example.org/contact".into(),
+            snippet: "xjane@example.com and jane@example.com.attacker.test".into(),
+            engine: "Browser Companion Bridge".into(),
+            category: DorkCategory::GeneralMentions,
+            dork_used: "Companion Browser Sync (\"jane@example.com\")".into(),
+        };
+        assert!(analyze_results(vec![hit.clone()], &target, false).await.is_empty());
+        hit.dork_used = "Companion Browser Sync (\"9876543210\")".into();
+        hit.snippet = "Unrelated listing".into();
+        assert!(analyze_results(vec![hit.clone()], &target, false).await.is_empty());
+        hit.dork_used = "Companion Browser Sync (\"second@example.org\")".into();
+        hit.snippet = "second@example.org".into();
+        let results = analyze_results(vec![hit], &target, false).await;
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].pii_leaks, vec![PiiLeakType::Email("second@example.org".into())]);
+    }
 
     #[test]
     fn test_normalize_url_strips_tracking() {
