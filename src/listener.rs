@@ -545,7 +545,7 @@ pub async fn accept_companion_results(
                             );
                         }
                         let diag_suffix = match (&diag, count) {
-                            (Some(d), 0) if !d.is_empty() => format!(" [{}]", d),
+                            (Some(d), 0) if !d.is_empty() => format!(" [{}]", crate::report::terminal(d)),
                             _ => String::new(),
                         };
                         println!(

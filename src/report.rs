@@ -98,8 +98,8 @@ pub fn print_terminal_report(
     println!(
         "{}  Target: {}  |  Engine: {}",
         style("STALKER-SEARCH PRIVACY AUDIT").bold().cyan(),
-        style(target.display_label()).bold().white(),
-        style(engine_name).yellow()
+        style(terminal(target.display_label())).bold().white(),
+        style(terminal(engine_name)).yellow()
     );
     println!(
         "{}",
@@ -133,39 +133,49 @@ pub fn print_terminal_report(
         println!(
             "  {} {}",
             style("Exposed Emails    :").bold(),
-            style(summary.emails.into_iter().collect::<Vec<_>>().join(", "))
-                .red()
-                .bold()
+            style(terminal(
+                summary.emails.into_iter().collect::<Vec<_>>().join(", ")
+            ))
+            .red()
+            .bold()
         );
     }
     if !summary.phones.is_empty() {
         println!(
             "  {} {}",
             style("Exposed Phones    :").bold(),
-            style(summary.phones.into_iter().collect::<Vec<_>>().join(", "))
-                .red()
-                .bold()
+            style(terminal(
+                summary.phones.into_iter().collect::<Vec<_>>().join(", ")
+            ))
+            .red()
+            .bold()
         );
     }
     if !summary.handles.is_empty() {
         println!(
             "  {} {}",
             style("Discovered Handles:").bold(),
-            style(summary.handles.into_iter().collect::<Vec<_>>().join(", ")).cyan()
+            style(terminal(
+                summary.handles.into_iter().collect::<Vec<_>>().join(", ")
+            ))
+            .cyan()
         );
     }
     if !summary.variants.is_empty() {
         println!(
             "  {} {}",
             style("Matched Variants  :").bold(),
-            summary.variants.into_iter().collect::<Vec<_>>().join(", ")
+            terminal(summary.variants.into_iter().collect::<Vec<_>>().join(", "))
         );
     }
     if !summary.platforms.is_empty() {
         println!(
             "  {} {}",
             style("Active Domains    :").bold(),
-            style(summary.platforms.into_iter().collect::<Vec<_>>().join(", ")).yellow()
+            style(terminal(
+                summary.platforms.into_iter().collect::<Vec<_>>().join(", ")
+            ))
+            .yellow()
         );
     }
     println!();
@@ -203,14 +213,22 @@ pub fn print_terminal_report(
             .join("\n");
 
         let verified_badge = if f.page_verified { " [Verified]" } else { "" };
-        let ref_col = format!("{}{}\n{}", f.title.trim(), verified_badge, f.url);
+        let ref_col = format!(
+            "{}{}\n{}",
+            terminal(f.title.trim()),
+            verified_badge,
+            terminal(&f.url)
+        );
 
         let mut signals = Vec::new();
         for leak in &f.pii_leaks {
-            signals.push(format!("! {}", leak));
+            signals.push(format!("! {}", terminal(leak.to_string())));
         }
         if !f.matched_context.is_empty() {
-            signals.push(format!("Context: {}", f.matched_context.join(", ")));
+            signals.push(format!(
+                "Context: {}",
+                terminal(f.matched_context.join(", "))
+            ));
         }
         if signals.is_empty() {
             signals.push("Name match".to_string());
@@ -244,12 +262,15 @@ pub fn print_terminal_report(
             println!(
                 "  {}. {} ({})",
                 idx + 1,
-                style(&f.domain).bold(),
-                style(&f.url).underlined()
+                style(&terminal(&f.domain)).bold(),
+                style(&terminal(&f.url)).underlined()
             );
-            println!("     Action: {}", f.remediation_advice);
+            println!("     Action: {}", terminal(&f.remediation_advice));
             if let Some(rem_url) = &f.remediation_url {
-                println!("     Opt-out / Removal Link: {}", style(rem_url).cyan());
+                println!(
+                    "     Opt-out / Removal Link: {}",
+                    style(terminal(rem_url)).cyan()
+                );
             }
         }
         println!();
@@ -396,4 +417,16 @@ fn build_markdown_report(
     }
 
     out
+}
+
+pub fn terminal(value: impl AsRef<str>) -> String {
+    value
+        .as_ref()
+        .chars()
+        .map(|c| if c.is_control() { '�' } else { c })
+        .collect()
+}
+#[test]
+fn escapes_terminal_controls() {
+    assert_eq!(terminal("é\x1b]0;title\x07\u{9b}2J\r"), "é�]0;title��2J�");
 }
