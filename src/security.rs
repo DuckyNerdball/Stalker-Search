@@ -74,3 +74,43 @@ mod tests {
         assert!(trusted_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:7878\r\nOrigin: moz-extension://test-extension\r\n\r\n", 7878));
     }
 }
+
+/// Write via a new private inode, including when replacing an older public file.
+pub fn private_write(path: &std::path::Path, value: &str) -> std::io::Result<()> {
+    use std::fs::{self, OpenOptions};
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(".stalker-{}.tmp", new_token()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp)?;
+    let result = (|| {
+        file.write_all(value.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+#[test]
+#[cfg(unix)]
+fn replaces_public_files_privately() {
+    use std::os::unix::fs::PermissionsExt;
+    let path = std::env::temp_dir().join(new_token());
+    std::fs::write(&path, "old").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    private_write(&path, "new").unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    std::fs::remove_file(path).unwrap();
+}

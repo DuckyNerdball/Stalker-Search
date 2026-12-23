@@ -1,3 +1,4 @@
+use crate::security::private_write;
 use crate::dorks::ScanTarget;
 use crate::models::{AnalyzedFinding, PiiLeakType, RiskLevel};
 use anyhow::{Context, Result};
@@ -8,7 +9,6 @@ use comfy_table::{
 };
 use console::style;
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
 struct IdentityFootprintSummary {
@@ -291,11 +291,11 @@ pub fn export_report(
     if ext == "json" {
         let json_str = serde_json::to_string_pretty(findings)
             .context("Failed to serialize findings to JSON")?;
-        fs::write(path, json_str)
+        private_write(path, &json_str)
             .with_context(|| format!("Failed to write JSON report to {}", path.display()))?;
     } else {
         let md = build_markdown_report(target, engine_name, findings);
-        fs::write(path, md)
+        private_write(path, &md)
             .with_context(|| format!("Failed to write Markdown report to {}", path.display()))?;
     }
 
