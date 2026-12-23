@@ -485,7 +485,7 @@ async fn run() -> Result<()> {
             pb.set_message(
                 "Sweeping Public APIs (Google News RSS, arXiv, GitHub, GitLab, StackOverflow, NPM, Reddit, OpenAlex, ORCID, Crossref, Archive.org)...",
             );
-            all_raw_results.extend(run_direct_osint_sweep(&target).await);
+            all_raw_results.extend(run_direct_osint_sweep(&target, search_engine.as_ref()).await);
             pb.inc(1);
 
             // Step 2: Run background web queries through DuckDuckGo or configured SearXNG.

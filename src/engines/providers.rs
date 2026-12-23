@@ -14,6 +14,7 @@ tokio::task_local! {
 struct Diagnostics {
     warnings: BTreeSet<String>,
     suspended: HashSet<String>,
+    failed: HashSet<String>,
 }
 
 pub async fn collect<T>(future: impl Future<Output = T>) -> (T, Vec<String>) {
@@ -65,13 +66,20 @@ fn warn(host: &str, reason: &str, suspend: bool) {
         state
             .warnings
             .insert(format!("{}: {}", provider_name(host), reason));
+        state.failed.insert(host.to_owned());
         if suspend {
             state.suspended.insert(host.to_owned());
         }
     });
 }
 
-fn suspended(host: &str) -> bool {
+pub(crate) fn failed(host: &str) -> bool {
+    DIAGNOSTICS
+        .try_with(|state| state.borrow().failed.contains(host))
+        .unwrap_or(false)
+}
+
+pub(super) fn suspended(host: &str) -> bool {
     DIAGNOSTICS
         .try_with(|state| state.borrow().suspended.contains(host))
         .unwrap_or(false)
@@ -91,6 +99,26 @@ impl RequestExt for RequestBuilder {
     }
 }
 
+// Retry one transient DataCite server error within the original time budget.
+// Refusals, rate limits and server-specified retry schedules are left alone.
+async fn datacite_request(request: RequestBuilder) -> reqwest::Result<Response> {
+    use std::time::{Duration, Instant};
+    let budget = Duration::from_secs(30);
+    let started = Instant::now();
+    let retry = request.try_clone();
+    let first = request.timeout(budget).send().await?;
+    if !matches!(first.status().as_u16(), 500 | 502 | 503 | 504)
+        || first.headers().contains_key(reqwest::header::RETRY_AFTER)
+        || budget.saturating_sub(started.elapsed()) < Duration::from_secs(4)
+    {
+        return Ok(first);
+    }
+    let Some(retry) = retry else { return Ok(first) };
+    drop(first);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    retry.timeout(budget.saturating_sub(started.elapsed())).send().await
+}
+
 async fn send(request: RequestBuilder, optional: bool) -> Result<ProviderResponse> {
     let host = request
         .try_clone()
@@ -103,7 +131,11 @@ async fn send(request: RequestBuilder, optional: bool) -> Result<ProviderRespons
             provider_name(&host)
         ));
     }
-    let response = request.send().await.map_err(|error| {
+    let response = if host == "api.datacite.org" {
+        datacite_request(request).await
+    } else {
+        request.send().await
+    }.map_err(|error| {
         let reason = if error.is_timeout() {
             "request timed out"
         } else {
@@ -373,5 +405,30 @@ async fn enforces_advertised_and_chunked_limits() {
             .unwrap_err()
             .to_string()
             .contains("size limit"));
+    }
+}
+
+#[tokio::test]
+async fn datacite_retries_one_server_error_but_respects_refusals() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for (first, extra, expected) in [
+        (500, "", 200),
+        (503, "Retry-After: 60\r\n", 503),
+        (429, "", 429),
+        (403, "", 403),
+        (202, "", 202),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for code in [first, 200].into_iter().take(if expected == 200 { 2 } else { 1 }) {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                stream.read(&mut [0; 4096]).await.unwrap();
+                stream.write_all(format!("HTTP/1.1 {code} Test\r\n{extra}Content-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(datacite_request(client.get(url)).await.unwrap().status().as_u16(), expected);
+        server.await.unwrap();
     }
 }

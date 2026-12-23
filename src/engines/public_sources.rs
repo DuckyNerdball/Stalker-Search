@@ -120,7 +120,7 @@ fn normalize_name(name: &str) -> String {
         .join(" ")
 }
 
-fn datacite_query(target: &ScanTarget) -> Option<String> {
+pub(crate) fn datacite_query(target: &ScanTarget) -> Option<String> {
     let clauses: Vec<_> = target
         .exact_name_variants()
         .into_iter()

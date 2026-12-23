@@ -93,6 +93,7 @@ struct UiScanResponse {
     raw_hits_count: usize,
     stopped: bool,
     provider_warnings: Vec<String>,
+    manual_searches: Vec<(String, String)>,
     dorks: Vec<DorkQuery>,
     findings: Vec<AnalyzedFinding>,
     summary: UiSummaryStats,
@@ -455,7 +456,7 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         effective_max
     };
     // The provider collector handles Stop and returns its completed results.
-    let osint_fut = run_direct_osint_sweep(&target);
+    let osint_fut = run_direct_osint_sweep(&target, search_engine.as_ref());
     let dork_fut = async {
         let mut hits_out = Vec::new();
         for dork in &dorks {
@@ -557,7 +558,33 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         }
     }
 
+    let mut manual_searches = Vec::new();
+    if !was_stopped {
+        use crate::engines::providers::failed;
+        if failed("api.datacite.org") {
+            if let Some(query) = crate::engines::public_sources::datacite_query(&target) {
+                manual_searches.push(("DataCite".to_owned(), query));
+            }
+        }
+        if failed("html.duckduckgo.com") {
+            for dork in &dorks {
+                manual_searches.push(("DuckDuckGo".to_owned(), dork.query.clone()));
+            }
+        }
+        if failed("www.reddit.com") {
+            let mut queries = std::collections::BTreeSet::new();
+            if !target.exact_name_variants().is_empty() {
+                queries.insert(target.strict_name_clause());
+            }
+            for value in target.emails.iter().chain(&target.phones) {
+                queries.insert(format!("\"{}\"", value.trim()));
+            }
+            manual_searches.extend(queries.into_iter().map(|q| ("Reddit".to_owned(), q)));
+        }
+    }
+
     Ok(UiScanResponse {
+        manual_searches,
         target_label: target.display_label(),
         engine_name: search_engine.name().to_string(),
         raw_hits_count,
@@ -1527,6 +1554,11 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <div id="provider-warnings" hidden role="status">
         <p><strong>Some sources could not be checked. Results may be incomplete.</strong></p>
         <ul id="provider-warning-list"></ul>
+        <details id="manual-searches" hidden>
+          <summary>Check unavailable sources manually</summary>
+          <p>Each button sends the displayed query to that site in a new tab. Results stay in that tab.</p>
+          <ul id="manual-search-list"></ul>
+        </details>
       </div>
 
       <div class="stats-grid">
@@ -2101,6 +2133,31 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
           item.textContent = warning;
           warningList.appendChild(item);
         });
+        const manual = document.getElementById('manual-search-list');
+        manual.textContent = '';
+        document.getElementById('manual-searches').hidden = !(data.manual_searches || []).length;
+        const destinations = new Map([
+          ['DuckDuckGo', ['https://duckduckgo.com/', 'q']],
+          ['Reddit', ['https://www.reddit.com/search/', 'q']],
+          ['DataCite', ['https://commons.datacite.org/doi.org', 'query']],
+        ]);
+        for (const [provider, query] of data.manual_searches || []) {
+          if (!destinations.has(provider)) continue;
+          const item = document.createElement('li');
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'btn btn-ghost';
+          button.textContent = provider;
+          button.addEventListener('click', () => {
+            const [base, key] = destinations.get(provider);
+            const url = new URL(base);
+            url.searchParams.set(key, query);
+            window.open(url.href, '_blank', 'noopener,noreferrer');
+          });
+          item.appendChild(button);
+          item.appendChild(document.createTextNode(' ' + query));
+          manual.appendChild(item);
+        }
         const stopBadge = data.stopped ? ' · Stopped early by user' : '';
         document.getElementById('results-subtitle').textContent =
           `${data.target_label} · ${data.raw_hits_count} raw hits analyzed${stopBadge}`;
@@ -2246,7 +2303,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
       document.getElementById('export-json-btn').addEventListener('click', () => {
         if (!currentReportData) return;
-        const blob = new Blob([JSON.stringify(currentReportData, null, 2)], { type: 'application/json' });
+        const { manual_searches, ...exportData } = currentReportData;
+        const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;

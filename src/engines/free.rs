@@ -77,6 +77,15 @@ impl FreeSearchEngine {
 
         let status = resp.status();
         let html = resp.text().await?;
+        Self::parse_ddg(status, &html, dork, max_results)
+    }
+
+    fn parse_ddg(
+        status: reqwest::StatusCode,
+        html: &str,
+        dork: &DorkQuery,
+        max_results: usize,
+    ) -> Result<Vec<RawSearchResult>> {
 
         if status == reqwest::StatusCode::ACCEPTED
             || status == reqwest::StatusCode::TOO_MANY_REQUESTS
@@ -92,7 +101,7 @@ impl FreeSearchEngine {
             bail!("DuckDuckGo HTML returned HTTP {}", status);
         }
 
-        let document = Html::parse_document(&html);
+        let document = Html::parse_document(html);
         let result_sel = Selector::parse(".result, .web-result").unwrap();
         let title_sel = Selector::parse("a.result__a").unwrap();
         let snippet_sel = Selector::parse(".result__snippet").unwrap();
@@ -145,10 +154,16 @@ impl FreeSearchEngine {
             });
         }
 
+        if results.is_empty() && max_results > 0
+            && document.select(&Selector::parse(".no-results, .result--no-result").unwrap()).next().is_none()
+        {
+            crate::engines::providers::source_failed(
+                "html.duckduckgo.com", "unrecognized results page",
+            );
+            bail!("DuckDuckGo returned an unrecognized results page");
+        }
         Ok(results)
     }
-
-
 }
 
 /// Automatically classifies a result into the most specific category based on its URL/title.
@@ -217,10 +232,12 @@ impl SearchEngine for FreeSearchEngine {
             return Ok(Vec::new());
         }
         let mut combined_hits = Vec::new();
+        let mut searx_ok = false;
 
         // 1. If a SearXNG instance is configured, query SearXNG (JSON or HTML) first
         if let Some(sx) = &self.searxng {
             if let Ok(mut sx_hits) = sx.search(dork, max_results).await {
+                searx_ok = true;
                 for h in &mut sx_hits {
                     h.category = infer_category(&h.url, &h.title, h.category);
                 }
@@ -230,6 +247,18 @@ impl SearchEngine for FreeSearchEngine {
 
         if is_scan_cancelled() {
             return Ok(combined_hits);
+        }
+
+        // A challenge suspends DuckDuckGo only. An empty SearXNG page is
+        // still a successful search and must not stop subsequent queries.
+        if crate::engines::providers::suspended("html.duckduckgo.com") {
+            if searx_ok {
+                return Ok(combined_hits);
+            }
+            if self.searxng.is_some() {
+                bail!("Configured search failed while DuckDuckGo is unavailable");
+            }
+            bail!("HUMAN_VERIFICATION_REQUIRED");
         }
 
         // 2. Polite 1.5s delay between HTML SERP queries
@@ -244,8 +273,11 @@ impl SearchEngine for FreeSearchEngine {
                 Ok(combined_hits)
             }
             Err(ddg_err) => {
-                if !combined_hits.is_empty() {
+                if searx_ok {
                     return Ok(combined_hits);
+                }
+                if self.searxng.is_some() {
+                    bail!("Both configured search and DuckDuckGo failed");
                 }
                 Err(ddg_err)
             }
@@ -264,10 +296,15 @@ fn unwrap_ddg_url(raw: &str) -> String {
     };
 
     if let Ok(parsed) = Url::parse(&normalized) {
-        for (k, v) in parsed.query_pairs() {
-            if k == "uddg" {
-                return v.into_owned();
+        if matches!(parsed.host_str(), Some("duckduckgo.com" | "html.duckduckgo.com" | "www.duckduckgo.com"))
+            && parsed.path().trim_end_matches('/') == "/l"
+        {
+            if let Some((_, value)) = parsed.query_pairs().find(|(key, _)| key == "uddg") {
+                return value.into_owned();
             }
+        }
+        if raw.starts_with("//") {
+            return normalized;
         }
     }
     raw.to_string()
@@ -350,7 +387,10 @@ async fn collect_provider_results(
 }
 
 /// Collect each provider as it finishes, retaining completed results on Stop.
-pub async fn run_direct_osint_sweep(target: &ScanTarget) -> Vec<RawSearchResult> {
+pub async fn run_direct_osint_sweep(
+    target: &ScanTarget,
+    engine: &dyn SearchEngine,
+) -> Vec<RawSearchResult> {
     if is_scan_cancelled() {
         return Vec::new();
     }
@@ -360,14 +400,14 @@ pub async fn run_direct_osint_sweep(target: &ScanTarget) -> Vec<RawSearchResult>
         .build()
         .unwrap_or_default();
     let pending: FuturesUnordered<ProviderJob<'_>> = FuturesUnordered::new();
-    pending.push(Box::pin(sweep_emails_and_phones(&client, target)));
+    pending.push(Box::pin(sweep_emails_and_phones(&client, target, engine)));
     pending.push(Box::pin(sweep_keybase_and_pgp(&client, target)));
     pending.push(Box::pin(sweep_bluesky(&client, target)));
     pending.push(Box::pin(sweep_datacite(&client, target)));
     if !target.full_name.trim().is_empty() || !target.aliases.is_empty() {
         pending.push(Box::pin(sweep_google_news_rss(&client, target)));
         pending.push(Box::pin(sweep_arxiv(&client, target)));
-        pending.push(Box::pin(sweep_reddit(&client, target)));
+        pending.push(Box::pin(sweep_reddit(engine, target)));
         pending.push(Box::pin(sweep_github(&client, target)));
         pending.push(Box::pin(sweep_gitlab(&client, target)));
         pending.push(Box::pin(sweep_stackexchange(&client, target)));
@@ -402,7 +442,11 @@ struct GithubCommitsWithAuthorResp {
     items: Vec<GithubCommitItemWithAuthor>,
 }
 
-async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<RawSearchResult> {
+async fn sweep_emails_and_phones(
+    client: &Client,
+    target: &ScanTarget,
+    engine: &dyn SearchEngine,
+) -> Vec<RawSearchResult> {
     let mut results = Vec::new();
     let mut discovered_github_logins: Vec<String> = Vec::new();
 
@@ -596,7 +640,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         }
 
         // Indexed Reddit pages; the direct Reddit API requires approved OAuth access.
-        results.extend(search_indexed_reddit(&quoted_email, 5, DorkCategory::ContactAndPii).await);
+        results.extend(search_indexed_reddit(engine, &quoted_email, 5, DorkCategory::ContactAndPii).await);
 
         if let Ok(resp) = client
             .get("https://hn.algolia.com/api/v1/search")
@@ -722,7 +766,7 @@ async fn sweep_emails_and_phones(client: &Client, target: &ScanTarget) -> Vec<Ra
         }
 
         // Search snippets are leads, not proof that this phone belongs to a user.
-        results.extend(search_indexed_reddit(&quoted_phone, 5, DorkCategory::ContactAndPii).await);
+        results.extend(search_indexed_reddit(engine, &quoted_phone, 5, DorkCategory::ContactAndPii).await);
 
         // HackerNews Algolia posts/comments mentioning the phone number
         if let Ok(resp) = client
@@ -898,8 +942,9 @@ async fn sweep_arxiv(client: &Client, target: &ScanTarget) -> Vec<RawSearchResul
 
 // --- 1. Indexed public Reddit pages (no direct Reddit API access) ---
 
-async fn sweep_reddit(_client: &Client, target: &ScanTarget) -> Vec<RawSearchResult> {
+async fn sweep_reddit(engine: &dyn SearchEngine, target: &ScanTarget) -> Vec<RawSearchResult> {
     search_indexed_reddit(
+        engine,
         &target.strict_name_clause(),
         8,
         DorkCategory::SocialProfiles,
@@ -925,6 +970,7 @@ fn reddit_only_results(hits: Vec<RawSearchResult>) -> Vec<RawSearchResult> {
 }
 
 async fn search_indexed_reddit(
+    engine: &dyn SearchEngine,
     query: &str,
     limit: usize,
     category: DorkCategory,
@@ -936,16 +982,6 @@ async fn search_indexed_reddit(
         query: format!("site:reddit.com {}", query),
         category,
         description: "Indexed public Reddit pages".into(),
-    };
-    let Ok(cfg) = crate::config::AppConfig::load() else {
-        crate::engines::providers::source_failed(
-            "www.reddit.com",
-            "search configuration unavailable",
-        );
-        return Vec::new();
-    };
-    let Ok(engine) = crate::engines::build_engine(cfg.default_engine, &cfg, None) else {
-        return Vec::new();
     };
     match engine.search(&dork, limit).await {
         Ok(hits) => reddit_only_results(hits),
@@ -2601,6 +2637,56 @@ mod tests {
             md5_hex(b"myemailaddress@example.com"),
             "0bc83cb571cd1c50ba6f3e8a78ef1346"
         );
+    }
+
+    #[tokio::test]
+    async fn duckduckgo_distinguishes_challenges_empty_pages_and_results() {
+        use crate::engines::providers::{collect, failed, suspended};
+        use reqwest::StatusCode;
+        let query = DorkQuery {
+            query: "site:reddit.com fixture".into(),
+            category: DorkCategory::GeneralMentions,
+            description: "Fixture".into(),
+        };
+        let parse = |html: &str| FreeSearchEngine::parse_ddg(StatusCode::OK, html, &query, 5);
+        let hits = parse(r#"<div class="result"><a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fwww.reddit.com%2Fr%2Frust">Rust</a></div>
+            <div class="result"><a class="result__a" href="//old.reddit.com/r/test">Test</a></div>"#).unwrap();
+        assert_eq!(reddit_only_results(hits).len(), 2);
+        assert!(parse("<div class='no-results'>No results</div>").unwrap().is_empty());
+        let (_, warnings) = collect(async {
+            assert!(parse("<html>Unexpected page</html>").is_err());
+            assert!(failed("html.duckduckgo.com"));
+            assert!(parse("<form class='anomaly-modal'></form>").is_err());
+            assert!(suspended("html.duckduckgo.com"));
+        }).await;
+        assert_eq!(warnings.len(), 2);
+        assert!(!failed("html.duckduckgo.com"));
+    }
+
+    #[tokio::test]
+    async fn reddit_uses_selected_engine_when_duckduckgo_is_suspended() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine = FreeSearchEngine::new(Some(format!("http://{}", listener.local_addr().unwrap()))).unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = [0; 4096];
+                let n = socket.read(&mut bytes).await.unwrap();
+                let request = String::from_utf8_lossy(&bytes[..n]);
+                assert!(request.contains("site%3Areddit.com"));
+                let body = r#"{"results":[]}"#;
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let (_, warnings) = crate::engines::providers::collect(async {
+            crate::engines::providers::verification_required("html.duckduckgo.com");
+            let hits = search_indexed_reddit(&engine, "fixture", 5, DorkCategory::GeneralMentions).await;
+            assert!(hits.is_empty());
+            assert!(!crate::engines::providers::failed("www.reddit.com"));
+        }).await;
+        assert_eq!(warnings.len(), 1);
+        server.await.unwrap();
     }
 
     #[test]
