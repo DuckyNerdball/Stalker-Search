@@ -1,3 +1,4 @@
+use super::providers::{bounded_body, PROVIDER_LIMIT};
 use crate::engines::SearchEngine;
 use crate::models::{DorkQuery, RawSearchResult};
 use anyhow::{bail, Context, Result};
@@ -60,7 +61,8 @@ impl SearxngSearch {
                 break;
             }
 
-            let parsed: SearxngResponse = resp.json().await?;
+            let parsed: SearxngResponse =
+                serde_json::from_slice(&bounded_body(resp, PROVIDER_LIMIT).await?)?;
             if parsed.results.is_empty() {
                 break;
             }
@@ -119,7 +121,8 @@ impl SearxngSearch {
                 break;
             }
 
-            let html = resp.text().await?;
+            let html =
+                String::from_utf8_lossy(&bounded_body(resp, PROVIDER_LIMIT).await?).into_owned();
             if html.contains("Making sure you&#39;re not a bot!")
                 || html.contains("Making sure you're not a bot!")
             {

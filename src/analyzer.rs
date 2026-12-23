@@ -733,7 +733,10 @@ async fn fetch_visible_text_safely(client: &Client, url: &str) -> Option<String>
         return None;
     }
 
-    let html_str = resp.text().await.ok()?;
+    let bytes = crate::engines::providers::bounded_body(resp, 1024 * 1024)
+        .await
+        .ok()?;
+    let html_str = String::from_utf8_lossy(&bytes);
     let lower_check = html_str.to_lowercase();
     if lower_check.contains("access is temporarily restricted")
         || lower_check.contains("just a moment...")

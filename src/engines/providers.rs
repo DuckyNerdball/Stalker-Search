@@ -140,6 +140,26 @@ async fn send(request: RequestBuilder, optional: bool) -> Result<ProviderRespons
     })
 }
 
+pub async fn bounded_body(mut response: Response, limit: usize) -> Result<Vec<u8>> {
+    if response
+        .content_length()
+        .is_some_and(|size| size > limit as u64)
+    {
+        anyhow::bail!("Response exceeds size limit");
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        anyhow::ensure!(
+            chunk.len() <= limit - body.len(),
+            "Response exceeds size limit"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub const PROVIDER_LIMIT: usize = 4 * 1024 * 1024;
+
 pub struct ProviderResponse {
     inner: Response,
     host: String,
@@ -151,20 +171,26 @@ impl ProviderResponse {
     }
 
     pub async fn text(self) -> Result<String> {
-        self.inner.text().await.map_err(|_| {
-            warn(&self.host, "response could not be read", false);
-            anyhow!("{}: response could not be read", provider_name(&self.host))
-        })
+        bounded_body(self.inner, PROVIDER_LIMIT)
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map_err(|_| {
+                warn(&self.host, "response could not be read", false);
+                anyhow!("{}: response could not be read", provider_name(&self.host))
+            })
     }
 
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
-        self.inner.json().await.map_err(|_| {
-            warn(&self.host, "response format could not be read", false);
-            anyhow!(
-                "{}: response format could not be read",
-                provider_name(&self.host)
-            )
-        })
+        bounded_body(self.inner, PROVIDER_LIMIT)
+            .await
+            .and_then(|bytes| Ok(serde_json::from_slice(&bytes)?))
+            .map_err(|_| {
+                warn(&self.host, "response format could not be read", false);
+                anyhow!(
+                    "{}: response format could not be read",
+                    provider_name(&self.host)
+                )
+            })
     }
 }
 
@@ -313,5 +339,38 @@ mod tests {
         })
         .await;
         assert_eq!(warnings, vec!["Configured search provider: request failed"]);
+    }
+}
+
+#[tokio::test]
+async fn enforces_advertised_and_chunked_limits() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    for payload in [
+        "Content-Length: 9000\r\n\r\n",
+        "Transfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n3\r\ndef\r\n0\r\n\r\n",
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            socket.read(&mut [0; 4096]).await.unwrap();
+            socket
+                .write_all(format!("HTTP/1.1 200 OK\r\n{payload}").as_bytes())
+                .await
+                .unwrap();
+        });
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        assert!(bounded_body(response, 5)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("size limit"));
     }
 }
