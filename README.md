@@ -103,7 +103,7 @@ Open `http://127.0.0.1:8080` and check that a search works. From the Stalker Sea
 cargo run --release -- config set --engine searxng --url http://127.0.0.1:8080
 ```
 
-On Windows, use `.\stalker-search.exe config set --engine searxng --url http://127.0.0.1:8080` instead. Replace the URL if your instance runs elsewhere. Restart Stalker Search, select **Background APIs Only**, and start a scan. No companion or API key is needed. After stopping the container, start it again with `docker start searxng`.
+On Windows, use `.\stalker-search.exe config set --engine searxng --url http://127.0.0.1:8080` instead. Use HTTPS for remote instances and omit credentials, query parameters and fragments. Restart Stalker Search, select **Background APIs Only**, and start a scan. No companion or API key is needed. After stopping the container, start it again with `docker start searxng`.
 
 ## Privacy & Credits
 

@@ -58,7 +58,7 @@ impl FreeSearchEngine {
             .timeout(Duration::from_secs(15))
             .user_agent(BROWSER_UA)
             .build()?;
-        let searxng = searxng_url.and_then(|u| SearxngSearch::new(u).ok());
+        let searxng = searxng_url.map(SearxngSearch::new).transpose()?;
         Ok(Self { client, searxng })
     }
 

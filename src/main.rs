@@ -575,7 +575,7 @@ fn handle_searxng_setup() -> Result<()> {
         "{}",
         style("==========================================================================").dim()
     );
-    println!("\nTip: You can run SearXNG locally with Docker via:\n  docker run -d -p 8080:8080 searxng/searxng\n");
+    println!("\nTip: You can run SearXNG locally with Docker via:\n  docker run -d -p 127.0.0.1:8080:8080 searxng/searxng\n");
     print!("Enter your SearXNG base URL (leave blank to use Zero-Key Free Mode): ");
     let _ = io::stdout().flush();
     let mut url = String::new();
@@ -593,6 +593,7 @@ fn handle_searxng_setup() -> Result<()> {
         );
     } else {
         cfg.default_engine = EngineKind::Free;
+        cfg.searxng.base_url = None;
         let path = cfg.save()?;
         println!(
             "\n{} Using Zero-Key Free Mode ({}).",

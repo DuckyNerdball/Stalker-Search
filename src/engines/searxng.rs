@@ -18,7 +18,9 @@ pub struct SearxngSearch {
 
 impl SearxngSearch {
     pub fn new(base_url: String) -> Result<Self> {
+        crate::config::validate_url(&base_url)?;
         let client = Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(15))
             .user_agent(BROWSER_UA)
             .build()?;

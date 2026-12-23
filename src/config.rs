@@ -50,11 +50,20 @@ impl AppConfig {
             }
         }
 
+        cfg.validate()?;
         Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.searxng.base_url {
+            validate_url(url)?;
+        }
+        Ok(())
     }
 
     /// Saves the configuration to `~/.stalker-search/config.toml`.
     pub fn save(&self) -> Result<PathBuf> {
+        self.validate()?;
         let path = Self::config_path()?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| {
@@ -68,4 +77,20 @@ impl AppConfig {
             .with_context(|| format!("Failed to write config file to {}", path.display()))?;
         Ok(path)
     }
+}
+
+pub fn validate_url(raw: &str) -> Result<()> {
+    use url::{Host, Url};
+    let url = Url::parse(raw)?;
+    let local = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain(name)) => name == "localhost",
+        None => false,
+    };
+    anyhow::ensure!(
+        url.has_host() && (url.scheme() == "https" || (local && url.scheme() == "http")),
+        "SearXNG requires HTTPS except on localhost or loopback addresses"
+    );
+    Ok(())
 }
