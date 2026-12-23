@@ -41,7 +41,7 @@ Companion scanning requires **Firefox 140+** or a compatible browser: **LibreWol
 
 ### Windows (10 / 11)
 
-1. Download **`stalker-search.exe`** and **`stalker-search-companion.zip`** from **[GitHub Releases](https://github.com/Venky7514/Stalker-Search/releases)**.
+1. Download **`stalker-search.exe`** and **`stalker-search-companion-1.4.6.zip`** from **[GitHub Releases](https://github.com/Venky7514/Stalker-Search/releases)**.
 2. **Unblock the executable:** Right click `stalker-search.exe` -> **Properties** -> check **Unblock** -> **Apply** (or run `Unblock-File .\stalker-search.exe` in PowerShell, or click **More info** -> **Run anyway**), then open `stalker-search.exe`.
 
 ### macOS (Apple Silicon & Intel)
@@ -70,12 +70,12 @@ Use the companion from the same release or source checkout; older builds cannot 
     <img src="https://blog.mozilla.org/addons/files/2020/04/get-the-addon-fx-apr-2020.svg" alt="Get the Addon" height="54">
   </a>
 
-- **Temporary Addon:** Open `about:debugging#/runtime/this-firefox` -> click **Load Temporary Addon...** -> select **`companion_extension/manifest.json`** (Linux) or **`stalker-search-companion.zip`** (Releases).
+- **Temporary Addon:** Open `about:debugging#/runtime/this-firefox` -> click **Load Temporary Addon...** -> select **`companion_extension/manifest.json`** (Linux) or **`stalker-search-companion-1.4.6.zip`** (Releases).
 - **For Incognito Search mode:** Open **`about:addons`** -> click **Stalker Search Companion** -> set **Run in Private Windows** to **`Allow`** (Firefox resets this to "Don't Allow" each time you reload a temporary addon).
 
 ---
 
-**Pair once for Google scans with companion 1.4.5.** Run `cargo run --release -- pair` or `.\stalker-search.exe pair` on Windows. Paste the private code into the companion popup and click **Save code**. Running the command again replaces the code.
+**Pair once for Google scans.** Open Stalker Search and select **Generate code** → **Copy code**. Paste it into Companion 1.4.6 and select **Save code**. After reinstalling or switching profiles, use **Pair Firefox** → **Replace code** and save the new code. This invalidates the old code for all profiles. Background searches can skip pairing.
 
 ## Step 3: Run Your Scan
 
@@ -85,8 +85,8 @@ Use the companion from the same release or source checkout; older builds cannot 
    - **Email & Phone Leak Scopes**: Choose whether to only check if your entered Gmail or phone number is leaked, or also discover all other Gmail addresses or phone numbers associated with the Name.
    - **Context**: Add comma separated context keywords (college, city, or company) to narrow common names.
 3. Choose a Search Mode and click **Search Footprint** (use **Stop Search** at any time to halt mid scan and review results collected so far):
-   - **Open Google Search (Faster)**: Scans up to 10 Google pages per query, clears scanned URLs from browser history, and closes scan tabs after syncing. Complete any CAPTCHA manually in the tab.
-   - **Incognito Search (Private)**: Uses a Private window without saving local browsing history. It does not make searches anonymous. Background API requests still run outside that window. Complete any verification manually in the tab.
+   - **Open Google Search (Faster)**: Scans up to 10 Google pages per query, clears scanned URLs from browser history, and closes scan tabs after syncing. You can skip a CAPTCHA or complete it manually.
+   - **Incognito Search (Private)**: Uses a Private window without saving local browsing history. It does not make searches anonymous. Background API requests still run outside that window. Close any tab asking you to sign in. Other tabs can continue.
    - **Background APIs Only**: Uses public datasets and background web searches without opening browser tabs or requiring the companion. Provider failures appear as warnings; results may be incomplete.
 
 ---
