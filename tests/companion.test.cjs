@@ -127,3 +127,44 @@ test('an initial verification redirect can register the original scan credential
   const verify = sender(`https://www.google.com/sorry/index?continue=${encodeURIComponent(continuation)}`);
   assert.equal((await handler({ action: 'bridge_ping' }, verify)).ok, true);
 });
+
+test('sign in gates are distinct from account links and result snippets', () => {
+  const detector = source.slice(source.indexOf('function requiresSignIn('),
+    source.indexOf('function isCaptchaOrVerifyPage('));
+  const requiresSignIn = vm.runInNewContext(detector + '; requiresSignIn');
+  function page(textContent, results = false) {
+    return { body: { textContent }, querySelector: selector =>
+      results && selector.includes('#rso h3') ? {} : null };
+  }
+  assert.equal(requiresSignIn(page('Sign in to confirm you’re not a bot')), true);
+  assert.equal(requiresSignIn(page('Sign in to verify that you are human')), true);
+  assert.equal(requiresSignIn(page('Sign in to see your search results')), true);
+  assert.equal(requiresSignIn(page('Sign in')), false);
+  assert.equal(requiresSignIn(page('Sign in to confirm you’re not a bot', true)), false);
+});
+
+test('a sign in wall is skipped only after the app confirms tab ownership', async () => {
+  for (const owned of [false, true]) {
+    const messages = [];
+    vm.runInNewContext(source, {
+      URLSearchParams, clearTimeout, crypto: require('node:crypto').webcrypto,
+      window: { location: new URL('https://www.google.com/search?q=Example') },
+      document: { body: { textContent: 'Sign in to confirm you’re not a robot' },
+        querySelector: () => null },
+      browser: { runtime: { sendMessage: async msg => {
+        messages.push(msg);
+        return { ok: owned, text: msg.action === 'bridge_ping' ? 'stalker_pong' : 'stalker_received_ok' };
+      } } },
+    });
+    await new Promise(setImmediate);
+    if (!owned) {
+      assert.deepEqual(messages.map(m => m.action), ['bridge_ping']);
+      continue;
+    }
+    const feed = messages.find(m => m.action === 'bridge_feed').payload;
+    assert.equal(feed.results.length, 0);
+    assert.equal(feed.done, true);
+    assert.equal(feed.diag, 'sign_in_required');
+    assert.equal(messages.at(-1).action, 'close_tab');
+  }
+});

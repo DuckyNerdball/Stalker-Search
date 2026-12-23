@@ -8,18 +8,23 @@
         dot.classList.add("online");
         text.textContent = "Local app running on 127.0.0.1:7878";
       } else {
-        text.textContent = "Standby (start app via cargo run)";
+        text.textContent = "Open Stalker Search to get a code";
       }
     })
     .catch(() => {
-      text.textContent = "Standby (start app via cargo run)";
+      text.textContent = "Open Stalker Search to get a code";
     });
 })();
 
 document.getElementById("pair").addEventListener("submit", async event => {
   event.preventDefault();
   const code = document.getElementById("code");
-  await browser.storage.local.set({ pairingKey: code.value });
+  try {
+    await browser.storage.local.set({ pairingKey: code.value });
+  } catch {
+    document.getElementById("paired").textContent = "Could not save. Try pairing in a regular Firefox window.";
+    return;
+  }
   code.value = "";
   document.getElementById("paired").textContent = "Code saved. Start a new scan.";
 });

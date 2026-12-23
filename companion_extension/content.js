@@ -73,6 +73,15 @@
     }
   }
 
+  function requiresSignIn(doc) {
+    // Ignore the usual account link and any matching text inside search results.
+    if (doc.querySelector("#rso h3, #search h3, #topstuff, #ofr")) return false;
+    const main = doc.querySelector("[role=dialog], main, #main") || doc.body;
+    const text = (main?.textContent || "").replace(/[’‘]/g, "'").replace(/\s+/g, " ");
+    return /\bsign in to (?:confirm|verify|prove) (?:that )?you(?:'re| are) (?:not a (?:bot|robot)|(?:a )?human)\b/i.test(text)
+      || /\bsign in to (?:continue (?:to|using) Google Search|see (?:your )?search results)\b/i.test(text);
+  }
+
   function isCaptchaOrVerifyPage(doc) {
     const href = window.location.href.toLowerCase();
     if (href.includes("/sorry/")) return true;
@@ -588,7 +597,7 @@
       if (isGoogleRedirectInterstitial(document)) {
         return { hits: [], interstitial: true, noResults: false };
       }
-      if (isCaptchaOrVerifyPage(document)) {
+      if (requiresSignIn(document) || isCaptchaOrVerifyPage(document)) {
         break;
       }
       hits = extractResultsFromDoc(document, seenUrls);
@@ -610,6 +619,9 @@
     setScanningGuard(true);
 
     const waitRes = await waitForPageResults(seenUrls);
+    if (requiresSignIn(document) || isCaptchaOrVerifyPage(document)) {
+      return { verification: true };
+    }
     if (waitRes.interstitial) {
       setScanningGuard(false);
       return { navigated: true };
@@ -684,6 +696,7 @@
     }
 
     let interruptedByCaptcha = false;
+    let signInRequired = false;
     let needsRealNavTo = null;
     let pagesScannedHere = 1;
     let stoppedByUser = false;
@@ -720,6 +733,10 @@
         const html = await resp.text();
         const parser = new DOMParser();
         const nextDoc = parser.parseFromString(html, "text/html");
+        if (requiresSignIn(nextDoc)) {
+          signInRequired = true;
+          break;
+        }
         if (isCaptchaOrVerifyPage(nextDoc)) {
           interruptedByCaptcha = true;
           break;
@@ -750,6 +767,7 @@
       pagesScanned: pagesScannedHere,
       visitedUrls,
       interruptedByCaptcha,
+      signInRequired,
       needsRealNavTo,
       stoppedByUser,
     };
@@ -784,36 +802,58 @@
     const startOffset = parseInt(params.get("start") || "0", 10) || 0;
     const startPageNum = Math.floor(startOffset / 10) + 1;
 
-    if (isCaptchaOrVerifyPage(document)) {
-      // Do NOT attach beforeunload on /sorry/ so Google can freely redirect back to /search once verified
+    async function handleVerification() {
       setScanningGuard(false);
+      let finished = false;
+      let verifyTimer;
+      async function skip(diag) {
+        if (finished) return;
+        finished = true;
+        clearTimeout(verifyTimer);
+        await sendFeedWithRetry({ results: [], done: true, diag });
+        scrubSearchedUrls([window.location.href], query);
+        await sendToBackground({ action: "close_tab" });
+      }
+      if (requiresSignIn(document)) return skip("sign_in_required");
+
       createOrUpdateHud({
-        tagText: "HUMAN VERIFICATION NEEDED",
-        headline: "Please Verify You Are Human in This Tab",
-        subtext:
-          "Google requested human verification in this window. Complete the check here (do NOT close this tab), or switch to 'Open Google Search (Faster)' mode.",
+        tagText: "Skip this tab",
+        headline: "Google requested verification",
+        subtext: "Skip this tab or complete the CAPTCHA manually. If asked to sign in, skip this tab.",
         mode: "warn",
       });
-      let verifyTimer = null;
-      const notifyVerify = async () => {
+      const button = document.getElementById("stalker-hud-tag");
+      button.addEventListener("click", event => {
+        event.stopImmediatePropagation();
+        button.disabled = true;
+        skip("verification_skipped");
+      }, { capture: true });
+      async function notifyVerify() {
+        if (finished) return;
+        if (requiresSignIn(document)) return skip("sign_in_required");
         const rep = await postStatus(
           "human_verify_needed",
-          "Google requires human verification in the opened browser tab. Complete it there to continue.",
+          "Google requested verification. Skip this tab if asked to sign in.",
           startPageNum,
           0
         );
-        if (await confirmScanStopped(rep)) {
-          if (verifyTimer) clearInterval(verifyTimer);
+        const stopped = await confirmScanStopped(rep);
+        if (finished) return;
+        if (stopped) {
           scrubSearchedUrls([window.location.href], query);
-          sendToBackground({ action: "close_tab" });
+          await sendToBackground({ action: "close_tab" });
+          return;
         }
-      };
+        verifyTimer = setTimeout(notifyVerify, 5000);
+      }
       await notifyVerify();
-      verifyTimer = setInterval(notifyVerify, 5000);
-      return;
     }
 
+    if (requiresSignIn(document) || isCaptchaOrVerifyPage(document)) {
+      return handleVerification();
+    }
     const res = await crawlFromCurrentTab(startPageNum);
+    if (res.verification) return handleVerification();
     if (res.navigated) {
       return;
     }
@@ -823,6 +863,7 @@
       pagesScanned,
       visitedUrls,
       interruptedByCaptcha,
+      signInRequired,
       needsRealNavTo,
       stoppedByUser,
     } = res;
@@ -845,15 +886,6 @@
       return;
     }
 
-    if (interruptedByCaptcha) {
-      await postStatus(
-        "human_verify_needed",
-        "Google paused pagination for verification after collecting initial results.",
-        startPageNum + pagesScanned - 1,
-        allResults.length
-      );
-    }
-
     // If background fetch() was JS-gated by Google, stream current page (`done: false`)
     // and navigate this tab directly to Page N+1!
     if (needsRealNavTo) {
@@ -864,7 +896,9 @@
       return;
     }
 
-    const diag = allResults.length === 0 ? buildDiagnostics(document) : "";
+    const diag = signInRequired ? "sign_in_required" :
+      interruptedByCaptcha ? "verification_skipped" :
+      allResults.length === 0 ? buildDiagnostics(document) : "";
     const feedReply = await sendFeedWithRetry({
       query,
       results: allResults,
