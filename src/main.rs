@@ -193,10 +193,6 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         deep_verify: bool,
 
-        /// Bypass local 24-hour query cache and force fresh search engine requests
-        #[arg(long, default_value_t = false)]
-        fresh: bool,
-
         /// Disable automatic username handle permutations from the full name
         #[arg(long, default_value_t = false)]
         no_auto_handles: bool,
@@ -347,7 +343,6 @@ async fn run() -> Result<()> {
             pages,
             max_per_dork,
             deep_verify,
-            fresh,
             no_auto_handles,
             export,
         } => {
@@ -412,7 +407,7 @@ async fn run() -> Result<()> {
             }
 
             let total_steps = dorks.len() as u64 + 1;
-            let mut cache = QueryCache::load();
+            let mut cache = QueryCache::default();
             let mut cache_hits_count = 0usize;
 
             println!(
@@ -470,24 +465,10 @@ async fn run() -> Result<()> {
             }
 
             // Step 1: Direct Public APIs (including Google News RSS, arXiv, GitHub, Reddit, OpenAlex, ORCID, Crossref, Archive.org, StackOverflow, NPM, Keybase)
-            let osint_cache_key = format!("osint_json_v4::{}", target.display_label().to_lowercase());
             pb.set_message(
                 "Sweeping Public APIs (Google News RSS, arXiv, GitHub, GitLab, StackOverflow, NPM, Reddit, OpenAlex, ORCID, Crossref, Archive.org)...",
             );
-            if !fresh {
-                if let Some(mut cached) = cache.get(&osint_cache_key) {
-                    cache_hits_count += 1;
-                    all_raw_results.append(&mut cached);
-                } else {
-                    let mut osint_hits = run_direct_osint_sweep(&target).await;
-                    cache.insert(osint_cache_key, osint_hits.clone());
-                    all_raw_results.append(&mut osint_hits);
-                }
-            } else {
-                let mut osint_hits = run_direct_osint_sweep(&target).await;
-                cache.insert(osint_cache_key, osint_hits.clone());
-                all_raw_results.append(&mut osint_hits);
-            }
+            all_raw_results.extend(run_direct_osint_sweep(&target).await);
             pb.inc(1);
 
             // Step 2: Run background web queries through DuckDuckGo or configured SearXNG.
@@ -499,13 +480,11 @@ async fn run() -> Result<()> {
                 }
 
                 let cache_key = format!("{:?}::{}", selected_kind, dork.query);
-                if !fresh {
-                    if let Some(mut cached) = cache.get(&cache_key) {
-                        cache_hits_count += 1;
-                        all_raw_results.append(&mut cached);
-                        pb.inc(1);
-                        continue;
-                    }
+                if let Some(mut cached) = cache.get(&cache_key) {
+                    cache_hits_count += 1;
+                    all_raw_results.append(&mut cached);
+                    pb.inc(1);
+                    continue;
                 }
 
                 pb.set_message(format!(
