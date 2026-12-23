@@ -73,6 +73,12 @@ class UiServerTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn('Failed to read' if path.is_dir() else 'Invalid TOML', result.stderr)
 
+    def test_cli_strict_context_requires_keyword(self):
+        result = subprocess.run([self.server.args[0], 'scan', '--name', 'Fixture', '--strict-context'],
+                                capture_output=True, text=True, timeout=3)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('context keyword', result.stderr)
+
     def test_slow_connections_are_bounded_and_released(self):
         clients = []
         try:

@@ -18,6 +18,14 @@ pub struct ScanTarget {
 }
 
 impl ScanTarget {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.strict_context || !self.context_keywords.is_empty(),
+            "Strict context requires at least one context keyword."
+        );
+        Ok(())
+    }
+
     /// Human-readable label for the scan target (Name, Email, Phone, or Username).
     pub fn display_label(&self) -> String {
         let mut parts = Vec::new();

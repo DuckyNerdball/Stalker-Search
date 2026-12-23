@@ -390,6 +390,7 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
 
     let cfg = AppConfig::load()?;
     let search_engine = build_engine(cfg.default_engine, &cfg, None)?;
+    target.validate()?;
     let dorks = generate_dorks(&target);
     let effective_max = req.pages.clamp(1, 10) * 10;
 

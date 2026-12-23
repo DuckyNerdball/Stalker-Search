@@ -305,6 +305,7 @@ async fn run() -> Result<()> {
                 auto_handles: !no_auto_handles,
                 strict_context: false,
             };
+            target.validate()?;
             let dorks = generate_dorks(&target);
             println!(
                 "\n{} Generated {} targeted dork queries for {}:\n",
@@ -386,6 +387,7 @@ async fn run() -> Result<()> {
             };
 
             let effective_max = max_per_dork.max(pages.clamp(1, 10) * 10);
+            target.validate()?;
             let dorks = generate_dorks(&target);
 
             let session = BridgeSession::new(
