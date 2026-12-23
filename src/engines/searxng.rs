@@ -39,7 +39,7 @@ impl SearxngSearch {
         max_results: usize,
     ) -> Result<Vec<RawSearchResult>> {
         let mut all_results = Vec::new();
-        let pages = ((max_results + 9) / 10).clamp(1, 5);
+        let pages = max_results.div_ceil(10).min(5);
 
         for pageno in 1..=pages {
             let p_str = pageno.to_string();
@@ -98,7 +98,7 @@ impl SearxngSearch {
         max_results: usize,
     ) -> Result<Vec<RawSearchResult>> {
         let mut all_results = Vec::new();
-        let pages = ((max_results + 9) / 10).clamp(1, 5);
+        let pages = max_results.div_ceil(10).min(5);
         let article_sel = Selector::parse("article.result, div.result").unwrap();
         let link_sel = Selector::parse("h3 a, a.url_header, h4 a").unwrap();
         let snippet_sel = Selector::parse("p.content, div.content, p.result-content").unwrap();
@@ -204,6 +204,9 @@ impl SearchEngine for SearxngSearch {
     }
 
     async fn search(&self, dork: &DorkQuery, max_results: usize) -> Result<Vec<RawSearchResult>> {
+        if max_results > 50 {
+            crate::engines::providers::source_failed("searxng", "Requested more than 50 results per query. SearXNG coverage is limited to five pages.");
+        }
         let endpoint = format!("{}/search", self.base_url);
 
         if let Ok(hits) = self.search_json(&endpoint, dork, max_results).await {
@@ -261,5 +264,19 @@ mod tests {
         let (result, warnings) = collect(engine.search(&query, 1)).await;
         assert!(result.is_err());
         assert_eq!(warnings, vec!["SearXNG: JSON and HTML searches failed"]);
+    }
+    #[tokio::test]
+    async fn reports_five_page_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let engine =
+            SearxngSearch::new(format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        drop(listener);
+        let query = DorkQuery {
+            query: "fixture".into(),
+            description: "Fixture".into(),
+            category: DorkCategory::SocialProfiles,
+        };
+        let (_, warnings) = collect(engine.search(&query, 51)).await;
+        assert!(warnings.iter().any(|w| w.contains("five pages")));
     }
 }
