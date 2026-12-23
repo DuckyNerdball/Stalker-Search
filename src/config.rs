@@ -73,7 +73,7 @@ impl AppConfig {
 
         let toml_str =
             toml::to_string_pretty(self).context("Failed to serialize configuration to TOML")?;
-        fs::write(&path, toml_str)
+        crate::security::private_write(&path, &toml_str)
             .with_context(|| format!("Failed to write config file to {}", path.display()))?;
         Ok(path)
     }
@@ -92,5 +92,32 @@ pub fn validate_url(raw: &str) -> Result<()> {
         url.has_host() && (url.scheme() == "https" || (local && url.scheme() == "http")),
         "SearXNG requires HTTPS except on localhost or loopback addresses"
     );
+    anyhow::ensure!(
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "Use a SearXNG base URL without credentials, query or fragment"
+    );
     Ok(())
+}
+#[test]
+fn validates_transport_and_secrets() {
+    for url in [
+        "http://127.0.0.1:8080",
+        "http://[::1]",
+        "http://localhost",
+        "https://example.org/path",
+    ] {
+        assert!(validate_url(url).is_ok());
+    }
+    for url in [
+        "http://example.org",
+        "http://localhost.example.org",
+        "https://u:p@example.org",
+        "https://example.org/?key=abc",
+        "file:///tmp",
+    ] {
+        assert!(validate_url(url).is_err());
+    }
 }

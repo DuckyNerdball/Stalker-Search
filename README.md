@@ -111,6 +111,8 @@ On Windows, use `.\stalker-search.exe config set --engine searxng --url http://1
 - **Inspiration**: Inspired in part by **[mxrch/GHunt](https://github.com/mxrch/GHunt)** for local browser companion architecture.
 
 
+Search results stay in memory for one scan. On Unix, the CLI saves reports and settings with owner access only.
+
 ## Development checks
 
 Scan tab credentials stay in extension memory; ordinary Google tabs are not
