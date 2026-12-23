@@ -56,6 +56,14 @@ class UiServerTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_rejects_invalid_inputs_before_scanning(self):
+        for field, value, message in [('strict_context', True, 'context keyword'),
+                                      ('aliases', 'Jane" OR example', 'quotes')]:
+            status, body = self.request('POST', '/api/scan', json.dumps({
+                'name': 'Fixture', field: value, 'browser_mode': 'none'}))
+            self.assertEqual(status, 400)
+            self.assertIn(message, body)
+
     def test_invalid_config_fails_closed(self):
         binary = self.server.args[0]
         with tempfile.TemporaryDirectory() as folder:

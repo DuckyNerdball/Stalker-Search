@@ -23,6 +23,21 @@ impl ScanTarget {
             !self.strict_context || !self.context_keywords.is_empty(),
             "Strict context requires at least one context keyword."
         );
+        for value in [&self.full_name, &self.phone_country_code]
+            .into_iter()
+            .chain(&self.aliases)
+            .chain(&self.usernames)
+            .chain(&self.emails)
+            .chain(&self.phones)
+            .chain(&self.context_keywords)
+        {
+            anyhow::ensure!(
+                !value
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '"' | '\\')),
+                "Search fields cannot contain quotes, backslashes or control characters."
+            );
+        }
         Ok(())
     }
 
@@ -713,6 +728,11 @@ mod tests {
         };
 
         let dorks = generate_dorks(&target);
+        let mut many = target.clone();
+        many.aliases.push(r#"Jane" OR site:example.org"#.into());
+        assert!(many.validate().is_err());
+        many.aliases = vec![r"Jane\Doe".into()];
+        assert!(many.validate().is_err());
         // Independent email dork (with dotted + undotted Gmail) and independent phone dork (with +44 & without +44)
         // must both exist within MAX_BROWSER_DORK_TABS even when Name + Context are provided!
         let browser_slice: Vec<&DorkQuery> = dorks.iter().take(MAX_BROWSER_DORK_TABS).collect();
