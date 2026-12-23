@@ -937,7 +937,13 @@ async fn search_indexed_reddit(
         category,
         description: "Indexed public Reddit pages".into(),
     };
-    let cfg = crate::config::AppConfig::load().unwrap_or_default();
+    let Ok(cfg) = crate::config::AppConfig::load() else {
+        crate::engines::providers::source_failed(
+            "www.reddit.com",
+            "search configuration unavailable",
+        );
+        return Vec::new();
+    };
     let Ok(engine) = crate::engines::build_engine(cfg.default_engine, &cfg, None) else {
         return Vec::new();
     };

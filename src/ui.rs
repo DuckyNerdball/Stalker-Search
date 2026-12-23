@@ -383,7 +383,7 @@ async fn execute_ui_scan_inner(req: UiScanRequest) -> Result<UiScanResponse> {
         strict_context: req.strict_context,
     };
 
-    let cfg = AppConfig::load().unwrap_or_default();
+    let cfg = AppConfig::load()?;
     let search_engine = build_engine(cfg.default_engine, &cfg, None)?;
     let dorks = generate_dorks(&target);
     let effective_max = req.pages.clamp(1, 10) * 10;

@@ -56,6 +56,23 @@ class UiServerTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_invalid_config_fails_closed(self):
+        binary = self.server.args[0]
+        with tempfile.TemporaryDirectory() as folder:
+            malformed = Path(folder) / 'config.toml'
+            malformed.write_text('default_engine = [')
+            for path in [malformed, Path(folder)]:
+                env = dict(os.environ, STALKER_SEARCH_CONFIG=str(path))
+                self.stop_server()
+                self.start_server(env)
+                status, body = self.request('POST', '/api/scan', json.dumps({'name': 'Fixture'}))
+                self.assertEqual(status, 400)
+                self.assertIn('Failed to read' if path.is_dir() else 'Invalid TOML', body)
+                result = subprocess.run([binary, 'scan', '--name', 'Fixture'], env=env,
+                                        capture_output=True, text=True, timeout=3)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Failed to read' if path.is_dir() else 'Invalid TOML', result.stderr)
+
     def test_busy_bridge_does_not_leave_scan_active(self):
         with socket.socket() as blocker:
             blocker.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)

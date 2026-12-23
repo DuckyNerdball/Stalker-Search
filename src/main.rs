@@ -358,7 +358,7 @@ async fn run() -> Result<()> {
                 );
             }
 
-            let cfg = AppConfig::load().unwrap_or_default();
+            let cfg = AppConfig::load()?;
             let selected_kind = engine.unwrap_or(cfg.default_engine);
             let search_engine = build_engine(selected_kind, &cfg, url)?;
 
@@ -582,7 +582,7 @@ fn handle_searxng_setup() -> Result<()> {
     io::stdin().read_line(&mut url)?;
     let trimmed = url.trim().to_string();
 
-    let mut cfg = AppConfig::load().unwrap_or_default();
+    let mut cfg = AppConfig::load()?;
     if !trimmed.is_empty() {
         cfg.searxng.base_url = Some(trimmed);
         let path = cfg.save()?;
@@ -1078,7 +1078,7 @@ pub fn open_urls_in_active_browser(urls: &[String], private_mode: bool) {
 fn handle_config(action: ConfigAction) -> Result<()> {
     match action {
         ConfigAction::Set { engine, url } => {
-            let mut cfg = AppConfig::load().unwrap_or_default();
+            let mut cfg = AppConfig::load()?;
             cfg.default_engine = engine;
             if let Some(u) = url {
                 cfg.searxng.base_url = Some(u);

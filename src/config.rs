@@ -35,11 +35,11 @@ impl AppConfig {
     /// Loads config from disk (if present) and overlays `STALKER_SEARXNG_URL` if set.
     pub fn load() -> Result<Self> {
         let path = Self::config_path()?;
-        let mut cfg = if path.exists() {
+        let mut cfg = if path.try_exists()? {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read config file at {}", path.display()))?;
             toml::from_str::<AppConfig>(&raw)
-                .with_context(|| format!("Failed to parse TOML in {}", path.display()))?
+                .map_err(|_| anyhow::anyhow!("Invalid TOML in {}", path.display()))?
         } else {
             AppConfig::default()
         };
