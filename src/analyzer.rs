@@ -147,14 +147,12 @@ pub fn matches_full_name_strict(
         }
     }
 
-    // 2. Check combined full-name handle slugs ("janedoe", "doejane")
-    for handle in target.effective_usernames() {
-        let h_lower = handle.trim().to_lowercase();
-        if h_lower.len() >= 4
-            && (raw_combined.contains(&h_lower) || decompounded.replace(' ', "").contains(&h_lower))
-        {
-            return true;
-        }
+    if target
+        .effective_usernames()
+        .iter()
+        .any(|h| identifier(&raw_combined, h, true))
+    {
+        return true;
     }
 
     // 3. Check explicit user-provided emails (including Gmail dot-insensitivity)
@@ -641,7 +639,7 @@ async fn evaluate_single_hit(
     let effective_handles = target.effective_usernames();
     let mut handle_matched = false;
     for handle in &effective_handles {
-        if !handle.trim().is_empty() && inspect_lower.contains(&handle.to_lowercase()) {
+        if identifier(&inspect_lower, handle, true) {
             handle_matched = true;
             let badge = format!("@{}", handle);
             if !matched_context.contains(&badge) {
@@ -717,6 +715,34 @@ async fn evaluate_single_hit(
         remediation_advice,
         remediation_url,
     }
+}
+
+fn identifier(lower: &str, value: &str, handle: bool) -> bool {
+    identifier_span(lower, value, handle).is_some()
+}
+
+fn identifier_span(lower: &str, value: &str, handle: bool) -> Option<(usize, usize)> {
+    let value = value.trim().trim_start_matches('@').to_lowercase();
+    if value.is_empty() {
+        return None;
+    }
+    let part = |c: char| {
+        c.is_alphanumeric()
+            || matches!(c, '_' | '-' | '’' | '\'')
+            || (handle && matches!(c, '.' | '+' | '%'))
+    };
+    lower
+        .match_indices(&value)
+        .find(|&(i, m)| {
+            let before = lower[..i].chars().next_back();
+            let after = &lower[i + m.len()..];
+            !before.is_some_and(part)
+                && !after.starts_with('@')
+                && (!after.chars().next().is_some_and(part)
+                    || (after.starts_with('.')
+                        && after[1..].chars().next().is_none_or(char::is_whitespace)))
+        })
+        .map(|(i, m)| (i, i + m.len()))
 }
 
 async fn fetch_visible_text_safely(client: &Client, url: &str) -> Option<String> {
